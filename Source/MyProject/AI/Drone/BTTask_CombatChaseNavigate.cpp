@@ -1,10 +1,12 @@
 #include "BTTask_CombatChaseNavigate.h"
 #include "BehaviorTree/BlackboardComponent.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Object.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_String.h"
 #include "AIController.h"
 #include "NavigationSystem.h"
 #include "DrawDebugHelpers.h"
 #include "MyProject/AI/Drone/DronePawn.h"
+#include "MyProject/AI/Drone/DroneNavFollowUtils.h"
 
 UBTTask_CombatChaseNavigate::UBTTask_CombatChaseNavigate()
 {
@@ -13,18 +15,41 @@ UBTTask_CombatChaseNavigate::UBTTask_CombatChaseNavigate()
 	bCreateNodeInstance = true;
 	TargetActorKey.SelectedKeyName = TEXT("TargetActor");
 	TargetActorKey.AddObjectFilter(this, GET_MEMBER_NAME_CHECKED(UBTTask_CombatChaseNavigate, TargetActorKey), AActor::StaticClass());
+	NavRouteStatusKey.SelectedKeyName = TEXT("NavRouteStatus");
+	NavRouteStatusKey.AddStringFilter(this, GET_MEMBER_NAME_CHECKED(UBTTask_CombatChaseNavigate, NavRouteStatusKey));
 }
 
 EBTNodeResult::Type UBTTask_CombatChaseNavigate::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
 {
 	PathState = FDroneNavPathState();
 	PathState.LastPathCalculationTime = -999.f;
+	LastMode = ECombatChaseNavigateMode::Orbit;
 	PreviousDist2D = -1.f;
 	OrbitAngleRad = FMath::RandRange(0.f, 2.f * PI);
 	OrbitStopTimer = 0.f;
 	OrbitMoveTimer = OrbitStopIntervalSec;
+	BlockedElapsedSec = 0.f;
 	bOrbitStopped = false;
 	return EBTNodeResult::InProgress;
+}
+
+EBTNodeResult::Type UBTTask_CombatChaseNavigate::AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
+{
+	PathState = FDroneNavPathState();
+	BlockedElapsedSec = 0.f;
+
+	if (AAIController* AI = OwnerComp.GetAIOwner())
+	{
+		if (ADronePawn* Drone = Cast<ADronePawn>(AI->GetPawn()))
+		{
+			const UPrimitiveComponent* Body = Drone->GetPhysicsBody();
+			const FVector HoldLoc = Body ? Body->GetComponentLocation() : Drone->GetActorLocation();
+			Drone->SetCommanderTargetLocation(HoldLoc);
+			Drone->ClearCommanderLookAtTarget();
+		}
+	}
+
+	return EBTNodeResult::Aborted;
 }
 
 ECombatChaseNavigateMode UBTTask_CombatChaseNavigate::ResolveMode(
@@ -34,12 +59,31 @@ ECombatChaseNavigateMode UBTTask_CombatChaseNavigate::ResolveMode(
 	float Dist2D,
 	float DeltaSeconds) const
 {
-	if (Dist2D < MinEngageDistance2D)
+	const float RepelEnter = MinEngageDistance2D;
+	const float RepelExit = MinEngageDistance2D + ModeHysteresisCm;
+	const float ChaseEnter = ChaseMaxDistance2D;
+	const float ChaseExit = ChaseMaxDistance2D - ModeHysteresisCm;
+
+	if (LastMode == ECombatChaseNavigateMode::Repel)
+	{
+		if (Dist2D < RepelExit)
+		{
+			return ECombatChaseNavigateMode::Repel;
+		}
+	}
+	else if (Dist2D < RepelEnter)
 	{
 		return ECombatChaseNavigateMode::Repel;
 	}
 
-	if (Dist2D > ChaseMaxDistance2D)
+	if (LastMode == ECombatChaseNavigateMode::Chase)
+	{
+		if (Dist2D > ChaseExit)
+		{
+			return ECombatChaseNavigateMode::Chase;
+		}
+	}
+	else if (Dist2D > ChaseEnter)
 	{
 		return ECombatChaseNavigateMode::Chase;
 	}
@@ -159,13 +203,6 @@ void UBTTask_CombatChaseNavigate::TickTask(UBehaviorTreeComponent& OwnerComp, ui
 		return;
 	}
 
-	AActor* TargetActor = Cast<AActor>(BB->GetValueAsObject(TargetActorKey.SelectedKeyName));
-	if (!TargetActor)
-	{
-		FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
-		return;
-	}
-
 	ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn);
 	if (!Drone)
 	{
@@ -173,14 +210,26 @@ void UBTTask_CombatChaseNavigate::TickTask(UBehaviorTreeComponent& OwnerComp, ui
 		return;
 	}
 
+	const UPrimitiveComponent* PhysBody = Drone->GetPhysicsBody();
+	const FVector PawnLoc = PhysBody ? PhysBody->GetComponentLocation() : ControlledPawn->GetActorLocation();
+
+	AActor* TargetActor = Cast<AActor>(BB->GetValueAsObject(TargetActorKey.SelectedKeyName));
+	if (!TargetActor || !IsValid(TargetActor) || TargetActor->IsActorBeingDestroyed())
+	{
+		Drone->SetCommanderTargetLocation(PawnLoc);
+		Drone->ClearCommanderLookAtTarget();
+		FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
+		return;
+	}
+
 	Drone->SetCommanderLookAtActor(TargetActor);
 
-	const FVector PawnLoc = ControlledPawn->GetActorLocation();
 	const FVector TargetLoc = TargetActor->GetActorLocation();
 	const FVector TargetVel = TargetActor->GetVelocity();
 	const float Dist2D = FVector::Dist2D(PawnLoc, TargetLoc);
 
 	const ECombatChaseNavigateMode Mode = ResolveMode(PawnLoc, TargetLoc, TargetVel, Dist2D, DeltaSeconds);
+	LastMode = Mode;
 	PreviousDist2D = Dist2D;
 
 	if (Mode == ECombatChaseNavigateMode::Orbit)
@@ -220,13 +269,35 @@ void UBTTask_CombatChaseNavigate::TickTask(UBehaviorTreeComponent& OwnerComp, ui
 	UNavigationSystemV1* NavSys = UNavigationSystemV1::GetCurrent(World);
 	const FVector FinalGoal = ProjectGoalToNav(World, NavSys, ControlledPawn, TargetActor, DesiredGoal, TargetLoc);
 
+	const float EnvelopeRadius = FDroneNavFollowUtils::ResolvePawnEnvelopeRadiusCm(ControlledPawn);
 	const float CurrentTime = World->GetTimeSeconds();
 	FDroneNavPathBuildParams BuildParams;
 	BuildParams.PathRebuildInterval = PathRebuildInterval;
 	BuildParams.AcceptanceRadius = AcceptanceRadius;
+	BuildParams.SweepSphereRadius = EnvelopeRadius;
 
-	FDroneNavFollowUtils::RebuildPathIfStale(
+	const EDroneNavPathResult NavResult = FDroneNavFollowUtils::RebuildPathIfStale(
 		World, NavSys, ControlledPawn, PawnLoc, FinalGoal, CurrentTime, PathState, BuildParams);
+
+	if (NavRouteStatusKey.SelectedKeyName != NAME_None)
+	{
+		BB->SetValueAsString(NavRouteStatusKey.SelectedKeyName, FDroneNavFollowUtils::NavResultToString(NavResult));
+	}
+
+	if (NavResult == EDroneNavPathResult::BlockedNoSafePath
+		|| NavResult == EDroneNavPathResult::NavigationUnavailable
+		|| NavResult == EDroneNavPathResult::InvalidInput)
+	{
+		Drone->SetCommanderTargetLocation(PawnLoc);
+		BlockedElapsedSec += DeltaSeconds;
+		if (BlockedElapsedSec >= BlockedGraceSeconds)
+		{
+			FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
+		}
+		return;
+	}
+
+	BlockedElapsedSec = 0.f;
 
 	bool bForceRebuild = false;
 	FDronePurePursuitParams PursuitParams;
@@ -234,6 +305,7 @@ void UBTTask_CombatChaseNavigate::TickTask(UBehaviorTreeComponent& OwnerComp, ui
 	PursuitParams.LookAheadTimeHorizon = LookAheadTimeHorizon;
 	PursuitParams.PathLookAheadMaxDistance = PathLookAheadMaxDistance;
 	PursuitParams.MaxCrossTrackError = MaxCrossTrackError;
+	PursuitParams.SweepSphereRadius = EnvelopeRadius;
 
 	float ActiveSpeedLimit = Drone->GetCommanderSpeedLimit();
 	if (ActiveSpeedLimit < 1.f)
@@ -241,7 +313,7 @@ void UBTTask_CombatChaseNavigate::TickTask(UBehaviorTreeComponent& OwnerComp, ui
 		ActiveSpeedLimit = PathLookAheadDistance / FMath::Max(LookAheadTimeHorizon, 0.01f);
 	}
 
-	FVector CommandTarget = FDroneNavFollowUtils::ComputePurePursuitCommand(
+	const FVector CommandTarget = FDroneNavFollowUtils::ComputePurePursuitCommand(
 		World, ControlledPawn, PawnLoc, PathState.CachedPathPoints, ActiveSpeedLimit, PursuitParams, &bForceRebuild);
 
 	if (bForceRebuild)

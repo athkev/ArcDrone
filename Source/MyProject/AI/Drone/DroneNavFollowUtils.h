@@ -6,20 +6,33 @@ class APawn;
 class UNavigationSystemV1;
 class UWorld;
 
+UENUM(BlueprintType)
+enum class EDroneNavPathResult : uint8
+{
+	DirectPathClear,
+	NavMeshPathFound,
+	BlockedNoSafePath,
+	NavigationUnavailable,
+	InvalidInput
+};
+
 /** Shared nav path build + pure pursuit used by BT follow tasks and combat chase. */
 struct FDroneNavPathState
 {
 	TArray<FVector> CachedPathPoints;
 	int32 CurrentWaypointIndex = 0;
 	float LastPathCalculationTime = 0.f;
+	EDroneNavPathResult LastResult = EDroneNavPathResult::InvalidInput;
 };
 
 struct FDroneNavPathBuildParams
 {
 	float PathRebuildInterval = 1.5f;
 	float AcceptanceRadius = 200.f;
-	float SweepSphereRadius = 200.f;
+	/** If <= 0, resolved automatically from ADronePawn::GetNavigationEnvelopeRadiusCm(). */
+	float SweepSphereRadius = 0.f;
 	float BisectorPushCm = 150.f;
+	bool bAllowPartialNavPath = false;
 };
 
 struct FDronePurePursuitParams
@@ -28,13 +41,30 @@ struct FDronePurePursuitParams
 	float LookAheadTimeHorizon = 0.6f;
 	float PathLookAheadMaxDistance = 1500.f;
 	float MaxCrossTrackError = 300.f;
-	float SweepSphereRadius = 200.f;
+	/** If <= 0, resolved automatically from ADronePawn::GetNavigationEnvelopeRadiusCm(). */
+	float SweepSphereRadius = 0.f;
 };
 
 class MYPROJECT_API FDroneNavFollowUtils
 {
 public:
-	static bool RebuildPathIfStale(
+	/** Resolves authoritative mesh-independent clearance radius (cm) for the pawn. */
+	static float ResolvePawnEnvelopeRadiusCm(const APawn* ControlledPawn, float OverrideRadiusCm = 0.f);
+
+	/** Builds consistent collision query params covering WorldStatic, WorldDynamic, PhysicsBody, and Pawn while ignoring pawn & its thruster assemblies. */
+	static void BuildNavigationQueryParams(
+		const APawn* ControlledPawn,
+		FCollisionObjectQueryParams& OutObjectParams,
+		FCollisionQueryParams& OutQueryParams);
+
+	/** Converts EDroneNavPathResult to a stable status string for Blackboard and telemetry. */
+	static FString NavResultToString(EDroneNavPathResult Result);
+
+	/**
+	 * Rebuilds path only when stale. Never synthesizes an unsafe straight-line path when
+	 * the direct sweep was blocked and NavMesh failed.
+	 */
+	static EDroneNavPathResult RebuildPathIfStale(
 		UWorld* World,
 		UNavigationSystemV1* NavSys,
 		APawn* ControlledPawn,

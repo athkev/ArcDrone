@@ -10,7 +10,7 @@ class UDronePolicyEpisodeState : public UInterface
 	GENERATED_BODY()
 };
 
-/** Implemented by managers that drive UDroneInteractor so observation memory (prev action, prev velocity) matches training. */
+/** Implemented by managers that drive UDroneInteractor so observation memory and action contract match between training and gameplay. */
 class MYPROJECT_API IDronePolicyEpisodeState
 {
 	GENERATED_BODY()
@@ -21,9 +21,41 @@ public:
 	virtual float GetObservationDeltaTimeForObs() const = 0;
 	virtual void StoreAgentActionForObs(int32 AgentId, const TArray<float>& Action) = 0;
 	virtual float GetMaxAllowedSpeedForObs() const { return 2000.f; }
+
+	virtual bool UseHoverTrimResidualActionsForControl() const { return true; }
+	virtual float GetResidualThrottleHalfRangeForControl() const { return 0.55f; }
+
+	/** Stores raw policy output, logical normalized command, and applied actuator arrays separately for telemetry & diagnostics. */
+	virtual void StoreAgentActionTelemetry(
+		int32 AgentId,
+		const TArray<float>& RawActions,
+		const TArray<float>& LogicalCommands,
+		const TArray<float>& AppliedActuators,
+		int32 NonFiniteCount,
+		int32 ClampedCount)
+	{
+		(void)RawActions;
+		(void)AppliedActuators;
+		(void)NonFiniteCount;
+		(void)ClampedCount;
+		StoreAgentActionForObs(AgentId, LogicalCommands);
+	}
+
+	/** Optional hook to record observation vector and finite/clamp diagnostics for telemetry. */
+	virtual void StoreAgentObservationTelemetry(
+		int32 AgentId,
+		const TArray<float>& Observation,
+		int32 NonFiniteCount,
+		int32 ClampedCount)
+	{
+		(void)AgentId;
+		(void)Observation;
+		(void)NonFiniteCount;
+		(void)ClampedCount;
+	}
+
 	/**
 	 * Training-only: when true, observation gatherers should use Out* instead of pawn commander state.
-	 * Default: not training — UDroneInteractor falls back to commander on ADronePawn.
 	 */
 	virtual bool GetTrainingNavigationForObs(int32 AgentId, FVector& OutTargetWorld, FVector& OutLookAtWorld,
 		bool& bOutExplicitLookAt, float& OutEpisodeSpeedLimitCmSec) const

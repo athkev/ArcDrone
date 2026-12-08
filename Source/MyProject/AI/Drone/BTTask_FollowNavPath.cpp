@@ -1,6 +1,7 @@
 #include "BTTask_FollowNavPath.h"
 #include "BehaviorTree/BlackboardComponent.h"
 #include "BehaviorTree/Blackboard/BlackboardKeyType_Vector.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_String.h"
 #include "AIController.h"
 #include "NavigationSystem.h"
 #include "DrawDebugHelpers.h"
@@ -16,6 +17,8 @@ UBTTask_FollowNavPath::UBTTask_FollowNavPath()
 	FinalTargetLocationKey.AddVectorFilter(this, GET_MEMBER_NAME_CHECKED(UBTTask_FollowNavPath, FinalTargetLocationKey));
 	IntermediateWaypointKey.AddVectorFilter(this, GET_MEMBER_NAME_CHECKED(UBTTask_FollowNavPath, IntermediateWaypointKey));
 	IntermediateWaypointKey.SelectedKeyName = TEXT("IntermediateWaypoint");
+	NavRouteStatusKey.SelectedKeyName = TEXT("NavRouteStatus");
+	NavRouteStatusKey.AddStringFilter(this, GET_MEMBER_NAME_CHECKED(UBTTask_FollowNavPath, NavRouteStatusKey));
 }
 
 EBTNodeResult::Type UBTTask_FollowNavPath::ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
@@ -25,7 +28,32 @@ EBTNodeResult::Type UBTTask_FollowNavPath::ExecuteTask(UBehaviorTreeComponent& O
 	bHasInterpolatedTarget = false;
 	InterpolatedTargetLocation = FVector::ZeroVector;
 	ArrivalHoldTimer = 0.f;
+	BlockedElapsedSec = 0.f;
+	bHasSafeCommandTarget = false;
+	LastSafeCommandTarget = FVector::ZeroVector;
 	return EBTNodeResult::InProgress;
+}
+
+EBTNodeResult::Type UBTTask_FollowNavPath::AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory)
+{
+	NavPathState = FDroneNavPathState();
+	BlockedElapsedSec = 0.f;
+	bHasSafeCommandTarget = false;
+
+	if (bHoldCurrentPositionOnAbort)
+	{
+		if (AAIController* AI = OwnerComp.GetAIOwner())
+		{
+			if (ADronePawn* Drone = Cast<ADronePawn>(AI->GetPawn()))
+			{
+				const UPrimitiveComponent* Body = Drone->GetPhysicsBody();
+				const FVector HoldLoc = Body ? Body->GetComponentLocation() : Drone->GetActorLocation();
+				Drone->SetCommanderTargetLocation(HoldLoc);
+			}
+		}
+	}
+
+	return EBTNodeResult::Aborted;
 }
 
 void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds)
@@ -39,7 +67,9 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 		return;
 	}
 
-	const FVector PawnLoc = ControlledPawn->GetActorLocation();
+	ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn);
+	UPrimitiveComponent* PhysBody = Drone ? Drone->GetPhysicsBody() : nullptr;
+	const FVector PawnLoc = PhysBody ? PhysBody->GetComponentLocation() : ControlledPawn->GetActorLocation();
 	const FVector FinalTarget = BB->GetValueAsVector(FinalTargetLocationKey.SelectedKeyName);
 
 	if (FVector::Dist(PawnLoc, FinalTarget) <= AcceptanceRadius)
@@ -50,7 +80,7 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 			return;
 		}
 
-		const float Speed = ControlledPawn->GetVelocity().Size();
+		const float Speed = PhysBody ? PhysBody->GetPhysicsLinearVelocity().Size() : ControlledPawn->GetVelocity().Size();
 		if (Speed <= StabilizedMaxSpeed)
 		{
 			ArrivalHoldTimer += DeltaSeconds;
@@ -71,19 +101,39 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 	}
 
 	UNavigationSystemV1* NavSys = UNavigationSystemV1::GetCurrent(GetWorld());
-	if (!NavSys)
-	{
-		FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
-		return;
-	}
-
 	const float CurrentTime = GetWorld()->GetTimeSeconds();
 	FDroneNavPathBuildParams BuildParams;
 	BuildParams.PathRebuildInterval = PathRebuildInterval;
 	BuildParams.AcceptanceRadius = AcceptanceRadius;
+	BuildParams.SweepSphereRadius = FDroneNavFollowUtils::ResolvePawnEnvelopeRadiusCm(ControlledPawn);
 
-	FDroneNavFollowUtils::RebuildPathIfStale(
+	const EDroneNavPathResult NavResult = FDroneNavFollowUtils::RebuildPathIfStale(
 		GetWorld(), NavSys, ControlledPawn, PawnLoc, FinalTarget, CurrentTime, NavPathState, BuildParams);
+
+	if (NavRouteStatusKey.SelectedKeyName != NAME_None)
+	{
+		BB->SetValueAsString(NavRouteStatusKey.SelectedKeyName, FDroneNavFollowUtils::NavResultToString(NavResult));
+	}
+
+	if (NavResult == EDroneNavPathResult::BlockedNoSafePath
+		|| NavResult == EDroneNavPathResult::NavigationUnavailable
+		|| NavResult == EDroneNavPathResult::InvalidInput)
+	{
+		// Never silently command a straight line through blocking geometry.
+		// Hold safely for BlockedGraceSeconds, then fail so the BT can choose a recovery branch.
+		if (Drone)
+		{
+			Drone->SetCommanderTargetLocation(PawnLoc);
+		}
+		BlockedElapsedSec += DeltaSeconds;
+		if (BlockedElapsedSec >= BlockedGraceSeconds)
+		{
+			FinishLatentTask(OwnerComp, EBTNodeResult::Failed);
+		}
+		return;
+	}
+
+	BlockedElapsedSec = 0.f;
 
 	if (bDrawPathDebug && NavPathState.CachedPathPoints.Num() > 0)
 	{
@@ -96,7 +146,7 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 	}
 
 	FVector CommandTarget = FinalTarget;
-	if (ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn))
+	if (Drone)
 	{
 		if (NavPathState.CachedPathPoints.Num() > 0)
 		{
@@ -114,6 +164,7 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 		PursuitParams.LookAheadTimeHorizon = LookAheadTimeHorizon;
 		PursuitParams.PathLookAheadMaxDistance = PathLookAheadMaxDistance;
 		PursuitParams.MaxCrossTrackError = MaxCrossTrackError;
+		PursuitParams.SweepSphereRadius = BuildParams.SweepSphereRadius;
 
 		bool bForceRebuild = false;
 		if (NavPathState.CachedPathPoints.Num() > 1)
@@ -126,6 +177,8 @@ void UBTTask_FollowNavPath::TickTask(UBehaviorTreeComponent& OwnerComp, uint8* N
 			}
 		}
 
+		bHasSafeCommandTarget = true;
+		LastSafeCommandTarget = CommandTarget;
 		Drone->SetCommanderTargetLocation(CommandTarget);
 	}
 

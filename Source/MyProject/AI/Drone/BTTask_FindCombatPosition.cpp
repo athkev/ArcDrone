@@ -6,6 +6,7 @@
 #include "NavigationSystem.h"
 #include "NavigationPath.h"
 #include "DrawDebugHelpers.h"
+#include "DroneNavFollowUtils.h"
 
 UBTTask_FindCombatPosition::UBTTask_FindCombatPosition()
 {
@@ -66,19 +67,21 @@ EBTNodeResult::Type UBTTask_FindCombatPosition::ExecuteTask(UBehaviorTreeCompone
 			{
 				// Fallback: Check if we can fly there directly over the disconnected NavMesh gap
 				FHitResult FlyHit;
-				FCollisionShape SphereShape = FCollisionShape::MakeSphere(100.f);
+				const float EnvelopeRadius = FDroneNavFollowUtils::ResolvePawnEnvelopeRadiusCm(ControlledPawn);
+				const FCollisionShape SphereShape = FCollisionShape::MakeSphere(EnvelopeRadius);
+				FCollisionObjectQueryParams FlyObjParams;
 				FCollisionQueryParams FlyParams;
-				FlyParams.AddIgnoredActor(ControlledPawn);
-				
-				bool bFlyBlocked = GetWorld()->SweepSingleByChannel(
-					FlyHit, 
-					PathStart, 
-					ProjectedLocation.Location, 
-					FQuat::Identity, 
-					ECC_WorldStatic, 
-					SphereShape, 
+				FDroneNavFollowUtils::BuildNavigationQueryParams(ControlledPawn, FlyObjParams, FlyParams);
+
+				const bool bFlyBlocked = GetWorld()->SweepSingleByObjectType(
+					FlyHit,
+					PathStart,
+					ProjectedLocation.Location,
+					FQuat::Identity,
+					FlyObjParams,
+					SphereShape,
 					FlyParams);
-				
+
 				if (bFlyBlocked)
 				{
 					UE_LOG(LogTemp, Warning, TEXT("BTTask: Path invalid and direct flight blocked"));

@@ -1,415 +1,904 @@
 #include "ThrusterComponent.h"
 #include "DroneMovementComponent.h"
+#include "DronePawn.h"
+#include "DroneThrusterAssembly.h"
+#include "Components/BoxComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "DrawDebugHelpers.h"
 #include "Net/UnrealNetwork.h"
 #include "NiagaraComponent.h"
 
 UThrusterComponent::UThrusterComponent()
 {
-    PrimaryComponentTick.bCanEverTick = true;
-    bEditableWhenInherited = true;
-    SetIsReplicatedByDefault(true);
+	PrimaryComponentTick.bCanEverTick = true;
+	bEditableWhenInherited = true;
+	SetIsReplicatedByDefault(true);
 
-    MaxThrust = 1000.f;
-    MaxHealth = 50.f;
-    Health = MaxHealth;
-    CurrentHealth = 1.f;
-    DamageImpulseStrength = 5000.f;
+	MaxThrust = 1000.f;
+	MaxHealth = 50.f;
+	Health = MaxHealth;
+	CurrentHealth = 1.f;
+	DamageImpulseStrength = 5000.f;
+	ThrusterAssemblyClass = ADroneThrusterAssembly::StaticClass();
+}
+
+void UThrusterComponent::ConfigureAssemblyPresentation()
+{
+    if (!ThrusterAssemblyActor || !IsValid(ThrusterAssemblyActor))
+    {
+        return;
+    }
+
+    ResolveThrustCenterOffsetFromPivot();
+
+    const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+
+    UStaticMesh* VisualMesh = LinkedMesh
+        ? LinkedMesh->GetStaticMesh()
+        : nullptr;
+
+    TArray<UMaterialInterface*> Materials;
+
+    FTransform VisualRelToPivot = FTransform::Identity;
+
+    if (LinkedMesh)
+    {
+        for (int32 i = 0; i < LinkedMesh->GetNumMaterials(); ++i)
+        {
+            Materials.Add(LinkedMesh->GetMaterial(i));
+        }
+
+        VisualRelToPivot =
+            LinkedMesh->GetComponentTransform().GetRelativeTransform(PivotWorld);
+    }
+
+    const FVector PivotOffsetInAssemblyBody =
+        -ResolvedThrustCenterOffsetFromPivot;
+
+    UNiagaraSystem* SmokeAsset = SmokeVfxAssetOverride
+        ? SmokeVfxAssetOverride
+        : (SmokeNiagaraComponent
+            ? SmokeNiagaraComponent->GetAsset()
+            : nullptr);
+
+    const FTransform SmokeRel =
+        (SmokeNiagaraComponent && LinkedMesh)
+        ? SmokeNiagaraComponent->GetComponentTransform().GetRelativeTransform(
+            LinkedMesh->GetComponentTransform())
+        : FTransform::Identity;
+
+    ThrusterAssemblyActor->ConfigureVisualPresentation(
+        VisualMesh,
+        Materials,
+        PivotOffsetInAssemblyBody,
+        VisualRelToPivot,
+        SmokeAsset,
+        SmokeRel);
 }
 
 void UThrusterComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
-    Super::GetLifetimeReplicatedProps(OutLifetimeProps);
-    DOREPLIFETIME(UThrusterComponent, bIsDetached);
-    DOREPLIFETIME(UThrusterComponent, ReplicatedGimbalTarget);
-    DOREPLIFETIME(UThrusterComponent, ReplicatedSmokeActive);
+	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
+	DOREPLIFETIME(UThrusterComponent, bIsDetached);
+	DOREPLIFETIME(UThrusterComponent, ReplicatedGimbalTarget);
+	DOREPLIFETIME(UThrusterComponent, ReplicatedPitchGimbalTarget);
+	DOREPLIFETIME(UThrusterComponent, ReplicatedSmokeActive);
+	DOREPLIFETIME(UThrusterComponent, ThrusterAssemblyActor);
 }
 
-// ---------------------------------------------------------------------------
-// BeginPlay
-// This is the ONLY place we force-rebuild the mesh transform cache.
-// BeginPlay is guaranteed to run after ALL SCS components are attached to
-// their parents, so GetAttachParent() on LinkedMesh is always valid here.
-// Do NOT rely on the cache being built earlier (Construction Script or
-// OnRegister) — the SCS attachment hierarchy is not finalized that early.
-// ---------------------------------------------------------------------------
+EDroneThrusterSlot UThrusterComponent::GetResolvedSlotId() const
+{
+	if (SlotId != EDroneThrusterSlot::Auto)
+	{
+		return SlotId;
+	}
+	return FDroneControlContract::InferSlotFromComponentName(GetName());
+}
+
+UPrimitiveComponent* UThrusterComponent::ResolveAuthoritativeHullBody() const
+{
+	if (const ADronePawn* Drone = Cast<ADronePawn>(GetOwner()))
+	{
+		return Drone->GetPhysicsBody();
+	}
+	return GetOwner() ? Cast<UPrimitiveComponent>(GetOwner()->GetRootComponent()) : nullptr;
+}
+
+FTransform UThrusterComponent::GetGimbalPivotWorldTransform() const
+{
+	if (OptionalGimbalPivotComponent && IsValid(OptionalGimbalPivotComponent))
+	{
+		return FTransform(GetComponentRotation(), OptionalGimbalPivotComponent->GetComponentLocation(), FVector::OneVector);
+	}
+
+	if (bUseComponentOriginAsGimbalPivot && GimbalPivotLocalOffset.IsNearlyZero())
+	{
+		return FTransform(GetComponentRotation(), GetComponentLocation(), FVector::OneVector);
+	}
+
+	const FVector PivotWorldLoc = GetComponentTransform().TransformPosition(GimbalPivotLocalOffset);
+	return FTransform(GetComponentRotation(), PivotWorldLoc, FVector::OneVector);
+}
+
+void UThrusterComponent::ResolveThrustCenterOffsetFromPivot()
+{
+	const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+
+	if (OptionalThrustCenterComponent && IsValid(OptionalThrustCenterComponent))
+	{
+		ResolvedThrustCenterOffsetFromPivot = PivotWorld.InverseTransformPositionNoScale(
+			OptionalThrustCenterComponent->GetComponentLocation());
+		return;
+	}
+
+	if (bAutoDetectThrustCenterFromVisualMesh)
+	{
+		if (LinkedMesh && LinkedMesh->GetStaticMesh())
+		{
+			// Exact geometric center of the thruster/circle from the StaticMesh bounding box,
+			// transformed into world space and then into the hinge pivot's local space.
+			const FVector MeshLocalCenter = LinkedMesh->GetStaticMesh()->GetBoundingBox().GetCenter();
+			const FVector CenterWorld = LinkedMesh->GetComponentTransform().TransformPosition(MeshLocalCenter);
+			ResolvedThrustCenterOffsetFromPivot = PivotWorld.InverseTransformPositionNoScale(CenterWorld);
+			return;
+		}
+
+		if (CollisionProxy)
+		{
+			const FVector ProxyCenterWorld = CollisionProxy->Bounds.Origin;
+			if (!ProxyCenterWorld.IsNearlyZero())
+			{
+				ResolvedThrustCenterOffsetFromPivot = PivotWorld.InverseTransformPositionNoScale(ProxyCenterWorld);
+				return;
+			}
+		}
+	}
+
+	ResolvedThrustCenterOffsetFromPivot = ThrustCenterLocalOffsetFromPivot;
+}
+
+FTransform UThrusterComponent::GetAssemblyBodyWorldTransform() const
+{
+	const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+	const FVector AssemblyCenterWorld = PivotWorld.TransformPositionNoScale(ResolvedThrustCenterOffsetFromPivot);
+	return FTransform(PivotWorld.GetRotation(), AssemblyCenterWorld);
+}
+
 void UThrusterComponent::BeginPlay()
 {
-    Super::BeginPlay();
+	Super::BeginPlay();
+	bHasThrusterBegunPlay = true;
 
-    CachedParentMesh = Cast<UPrimitiveComponent>(GetAttachParent());
+	CachedHullBody = ResolveAuthoritativeHullBody();
 
-    Health = FMath::Clamp(Health, 0.f, FMath::Max(MaxHealth, KINDA_SMALL_NUMBER));
-    RefreshNormalizedHealth();
+	Health = FMath::Clamp(Health, 0.f, FMath::Max(MaxHealth, KINDA_SMALL_NUMBER));
+	RefreshNormalizedHealth();
 
-    // Force re-arm so we always get a fresh cache with a valid OriginalLinkedMeshParent.
-    // Construction Script may have set LinkedMesh earlier but its GetAttachParent()
-    // was null at that point — BeginPlay fixes it.
-    bInitialMeshRotCached = false;
-    CacheLinkedMeshTransform();
+	bInitialMeshRotCached = false;
+	CacheLinkedMeshTransform();
+	ResolveThrustCenterOffsetFromPivot();
 
-    AActor* Owner = GetOwner();
-    if (Owner)
-    {
-        UDroneMovementComponent* Movement = Owner->FindComponentByClass<UDroneMovementComponent>();
-        if (Movement)
-        {
-            Movement->RegisterThruster(this);
-        }
-    }
+	if (bUseConstrainedAssemblyActor && GetOwner() && GetOwner()->HasAuthority())
+	{
+		SpawnOrSyncThrusterAssembly();
+	}
+
+	if (AActor* Owner = GetOwner())
+	{
+		if (UDroneMovementComponent* Movement = Owner->FindComponentByClass<UDroneMovementComponent>())
+		{
+			Movement->RegisterThruster(this);
+		}
+	}
 }
 
-// ---------------------------------------------------------------------------
-// CacheLinkedMeshTransform
-// Captures the linked mesh's authored zero-gimbal relative transform.
-// No-op if LinkedMesh is null or cache is already valid.
-// Call only after bInitialMeshRotCached has been reset to false.
-// ---------------------------------------------------------------------------
+void UThrusterComponent::SpawnOrSyncThrusterAssembly()
+{
+	UWorld* World = GetWorld();
+	AActor* Owner = GetOwner();
+	if (!World || !Owner || !Owner->HasAuthority())
+	{
+		return;
+	}
+
+	if (!CachedHullBody)
+	{
+		CachedHullBody = ResolveAuthoritativeHullBody();
+	}
+
+	ResolveThrustCenterOffsetFromPivot();
+	const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+	const FTransform AssemblyBodyWorld = GetAssemblyBodyWorldTransform();
+
+	if (!ThrusterAssemblyActor || !IsValid(ThrusterAssemblyActor))
+	{
+		UClass* SpawnClass = ThrusterAssemblyClass ? ThrusterAssemblyClass.Get() : ADroneThrusterAssembly::StaticClass();
+		FActorSpawnParameters Params;
+		Params.Owner = Owner;
+		Params.Instigator = Cast<APawn>(Owner);
+		Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+
+		ThrusterAssemblyActor = World->SpawnActor<ADroneThrusterAssembly>(
+			SpawnClass,
+			AssemblyBodyWorld.GetLocation(),
+			AssemblyBodyWorld.GetRotation().Rotator(),
+			Params);
+	}
+
+	if (!ThrusterAssemblyActor)
+	{
+		return;
+	}
+
+	// Transfer authored visual mesh & materials from LinkedMesh into WholeThrusterVisual.
+	UStaticMesh* VisualMesh = LinkedMesh ? LinkedMesh->GetStaticMesh() : nullptr;
+	TArray<UMaterialInterface*> Materials;
+	FTransform VisualRelToPivot = FTransform::Identity;
+	if (LinkedMesh)
+	{
+		const int32 NumMats = LinkedMesh->GetNumMaterials();
+		for (int32 i = 0; i < NumMats; ++i)
+		{
+			Materials.Add(LinkedMesh->GetMaterial(i));
+		}
+		VisualRelToPivot = LinkedMesh->GetComponentTransform().GetRelativeTransform(PivotWorld);
+	}
+
+	// GimbalVisualPivot sits at -ResolvedThrustCenterOffsetFromPivot inside ThrusterPhysicsBody,
+	// placing GimbalVisualPivot at the exact hinge pivot world location!
+	const FVector PivotOffsetInAssemblyBody = -ResolvedThrustCenterOffsetFromPivot;
+
+	if (CollisionProxy && !CollisionProxy->Bounds.BoxExtent.IsNearlyZero())
+	{
+		const FVector ProxyExtent = CollisionProxy->Bounds.BoxExtent;
+		if (ProxyExtent.X > 2.f && ProxyExtent.Y > 2.f && ProxyExtent.Z > 2.f)
+		{
+			AssemblyCollisionExtentCm = ProxyExtent;
+		}
+	}
+
+	UNiagaraSystem* SmokeAsset = SmokeVfxAssetOverride
+		? SmokeVfxAssetOverride
+		: (SmokeNiagaraComponent ? SmokeNiagaraComponent->GetAsset() : nullptr);
+	const FTransform SmokeRel = (SmokeNiagaraComponent && LinkedMesh)
+		? SmokeNiagaraComponent->GetComponentTransform().GetRelativeTransform(LinkedMesh->GetComponentTransform())
+		: FTransform::Identity;
+
+	ThrusterAssemblyActor->ConfigureVisualPresentation(
+		VisualMesh,
+		Materials,
+		PivotOffsetInAssemblyBody,
+		VisualRelToPivot,
+		SmokeAsset,
+		SmokeRel);
+
+	ThrusterAssemblyActor->AttachAndConstrainToHull(
+		CachedHullBody,
+		this,
+		GetResolvedSlotId(),
+		AssemblyBodyWorld,
+		AssemblyMassKg,
+		AssemblyCollisionExtentCm);
+
+	DisableLegacyPawnComponentsForAssembly();
+}
+
+void UThrusterComponent::DisableLegacyPawnComponentsForAssembly()
+{
+	if (LinkedMesh)
+	{
+		LinkedMesh->SetSimulatePhysics(false);
+		LinkedMesh->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		LinkedMesh->SetCollisionProfileName(TEXT("NoCollision"));
+		LinkedMesh->SetVisibility(false, true);
+		LinkedMesh->SetHiddenInGame(true);
+	}
+
+	if (CollisionProxy && CollisionProxy != LinkedMesh)
+	{
+		CollisionProxy->SetSimulatePhysics(false);
+		CollisionProxy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		CollisionProxy->SetCollisionProfileName(TEXT("NoCollision"));
+		CollisionProxy->SetVisibility(false, true);
+		CollisionProxy->SetHiddenInGame(true);
+	}
+
+	if (SmokeNiagaraComponent)
+	{
+		SmokeNiagaraComponent->DeactivateImmediate();
+		SmokeNiagaraComponent->SetActive(false, true);
+	}
+}
+
 void UThrusterComponent::CacheLinkedMeshTransform()
 {
-    if (!LinkedMesh || bInitialMeshRotCached) return;
+	if (!LinkedMesh || bInitialMeshRotCached)
+	{
+		return;
+	}
 
-    InitialLinkedMeshRelativeQuat      = LinkedMesh->GetRelativeTransform().GetRotation();
-    InitialLinkedMeshRelativeTransform = LinkedMesh->GetRelativeTransform();
-    OriginalLinkedMeshParent           = LinkedMesh->GetAttachParent();
-    bInitialMeshRotCached = true;
+	InitialLinkedMeshRelativeQuat = LinkedMesh->GetRelativeTransform().GetRotation();
+	InitialLinkedMeshRelativeTransform = LinkedMesh->GetRelativeTransform();
+	OriginalLinkedMeshParent = LinkedMesh->GetAttachParent();
+	bInitialMeshRotCached = true;
 }
 
-// ---------------------------------------------------------------------------
-// SetLinkedMesh
-// Blueprint-callable — the Construction Script calls this to wire each
-// ThrusterComponent to its propeller mesh.
-//
-// Workflow (same as CollisionProxy):
-//   1. Open Construction Script.
-//   2. Drag ThrusterComponent_FL from Components panel onto the graph.
-//   3. Drag PropellerMesh_FL from Components panel onto the graph.
-//   4. From ThrusterComponent_FL, pull a wire → "Set Linked Mesh".
-//   5. Connect PropellerMesh_FL to the In Mesh pin.
-//   Repeat for each thruster.
-//
-// Note: the cache is re-armed here but will be overwritten again at
-// BeginPlay (where GetAttachParent is guaranteed valid). That is correct.
-// ---------------------------------------------------------------------------
+void UThrusterComponent::SetGimbalPivotComponent(USceneComponent* InPivotComp)
+{
+	OptionalGimbalPivotComponent = InPivotComp;
+	ResolveThrustCenterOffsetFromPivot();
+}
+
+void UThrusterComponent::SetThrustCenterComponent(USceneComponent* InCenterComp)
+{
+	OptionalThrustCenterComponent = InCenterComp;
+	ResolveThrustCenterOffsetFromPivot();
+}
+
 void UThrusterComponent::SetLinkedMesh(UStaticMeshComponent* InMesh)
 {
-    if (LinkedMesh == InMesh) return;
+	if (LinkedMesh == InMesh)
+	{
+		return;
+	}
 
-    LinkedMesh = InMesh;
+	LinkedMesh = InMesh;
+	bInitialMeshRotCached = false;
+	CacheLinkedMeshTransform();
+	ResolveThrustCenterOffsetFromPivot();
 
-    // Attempt an early cache (may capture a null parent before BeginPlay).
-    // BeginPlay will always force a clean rebuild, so this is just a best-effort.
-    bInitialMeshRotCached = false;
-    CacheLinkedMeshTransform();
+	if (bHasThrusterBegunPlay && bUseConstrainedAssemblyActor && GetOwner() && GetOwner()->HasAuthority())
+	{
+		SpawnOrSyncThrusterAssembly();
+		if (UDroneMovementComponent* Movement = GetOwner()->FindComponentByClass<UDroneMovementComponent>())
+		{
+			Movement->RegisterThruster(this);
+		}
+	}
 }
 
 void UThrusterComponent::SetThrusterSmokeVfx(UNiagaraComponent* InNiagaraComp)
 {
-    SmokeNiagaraComponent = InNiagaraComp;
-    if (GetOwner() && GetOwner()->HasAuthority())
-    {
-        UpdateSmokeVfxFromHealth();
-    }
-    else
-    {
-        ApplySmokeVfxActive(ReplicatedSmokeActive);
-    }
+	SmokeNiagaraComponent = InNiagaraComp;
+	if (GetOwner() && GetOwner()->HasAuthority())
+	{
+		UpdateSmokeVfxFromHealth();
+	}
+	else
+	{
+		ApplySmokeVfxActive(ReplicatedSmokeActive);
+	}
 }
 
 void UThrusterComponent::SetThrusterVfx(UNiagaraComponent* InNiagaraComp)
 {
-    SetThrusterSmokeVfx(InNiagaraComp);
+	SetThrusterSmokeVfx(InNiagaraComp);
 }
 
-// ---------------------------------------------------------------------------
-// TickComponent — drives gimbal rotation on the linked propeller mesh.
-// ---------------------------------------------------------------------------
 void UThrusterComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
-    Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-    float DesiredAngle = TargetGimbalAlpha * MaxGimbalAngle;
-    CurrentGimbalAngle = FMath::FInterpTo(CurrentGimbalAngle, DesiredAngle, DeltaTime, GimbalInterpSpeed / MaxGimbalAngle);
+	if (!bIsDetached)
+	{
+		const float SafeMaxYaw = FMath::Max(MaxGimbalAngle, KINDA_SMALL_NUMBER);
+		const float DesiredYawDeg = TargetGimbalAlpha * MaxGimbalAngle;
+		CurrentGimbalAngle = FMath::FInterpTo(CurrentGimbalAngle, DesiredYawDeg, DeltaTime, GimbalInterpSpeed / SafeMaxYaw);
 
-    // Rotate LinkedMesh to match current gimbal angle.
-    // LinkedMesh and this ThrusterComponent are SIBLINGS under the same parent,
-    // so SetRelativeRotation operates in parent-local space.
-    if (LinkedMesh && !bIsDetached && bInitialMeshRotCached)
-    {
-        const FQuat ComponentRelativeQuat = GetRelativeTransform().GetRotation();
-        const FVector GimbalAxisInParent  = ComponentRelativeQuat.RotateVector(GimbalAxis.GetSafeNormal());
-        const FQuat   GimbalDelta(GimbalAxisInParent, FMath::DegreesToRadians(CurrentGimbalAngle));
-        LinkedMesh->SetRelativeRotation(GimbalDelta * InitialLinkedMeshRelativeQuat);
-    }
+		const float SafeMaxPitch = FMath::Max(MaxPitchGimbalAngle, KINDA_SMALL_NUMBER);
+		const float DesiredPitchDeg = TargetPitchGimbalAlpha * MaxPitchGimbalAngle;
+		CurrentPitchGimbalAngle = FMath::FInterpTo(CurrentPitchGimbalAngle, DesiredPitchDeg, DeltaTime, GimbalInterpSpeed / SafeMaxPitch);
+
+		UpdateVisualGimbalPresentation();
+	}
+
+	if (bDrawGimbalDebug && GetWorld())
+	{
+		const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+		const FVector ForceOrigin = GetThrustApplicationWorldLocation();
+		const FVector ThrustDir = GetCurrentThrustVector();
+
+		DrawDebugSphere(GetWorld(), PivotWorld.GetLocation(), 6.f, 8, FColor::Cyan, false, -1.f, 0, 1.5f);
+		DrawDebugSphere(GetWorld(), ForceOrigin, 7.f, 8, FColor::Green, false, -1.f, 0, 1.5f);
+		DrawDebugLine(GetWorld(), PivotWorld.GetLocation(), ForceOrigin, FColor::White, false, -1.f, 0, 1.0f);
+		DrawDebugDirectionalArrow(GetWorld(), ForceOrigin, ForceOrigin + ThrustDir * 60.f, 10.f, FColor::Yellow, false, -1.f, 0, 2.0f);
+	}
+}
+
+void UThrusterComponent::UpdateVisualGimbalPresentation()
+{
+	if (!bEnableVisualGimbalAnimation)
+	{
+		return;
+	}
+
+	const FQuat CombinedLocalQuat = GetCombinedLocalGimbalQuatForAnglesDeg(CurrentGimbalAngle, CurrentPitchGimbalAngle);
+
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ThrusterAssemblyActor->SetVisualGimbalRotation(CombinedLocalQuat);
+		return;
+	}
+
+	// Legacy fallback only when constrained assembly actor is disabled.
+	if (LinkedMesh && !bIsDetached && bInitialMeshRotCached)
+	{
+		const FQuat ComponentRelativeQuat = GetRelativeTransform().GetRotation();
+		const FQuat ParentSpaceDelta = ComponentRelativeQuat * CombinedLocalQuat * ComponentRelativeQuat.Inverse();
+		LinkedMesh->SetRelativeRotation(ParentSpaceDelta * InitialLinkedMeshRelativeQuat);
+	}
+}
+
+FVector UThrusterComponent::GetSafeLocalGimbalAxis() const
+{
+	const FVector LocalUp = FVector::UpVector;
+	FVector LocalAxis = GimbalAxis.GetSafeNormal();
+	if (LocalAxis.IsNearlyZero() || FMath::Abs(FVector::DotProduct(LocalAxis, LocalUp)) > 0.95f)
+	{
+		const FVector Fallback = FVector::CrossProduct(LocalUp, FVector::ForwardVector).GetSafeNormal();
+		LocalAxis = Fallback.IsNearlyZero() ? FVector::RightVector : Fallback;
+	}
+	return LocalAxis;
+}
+
+FVector UThrusterComponent::GetSafeLocalPitchGimbalAxis() const
+{
+	const FVector LocalUp = FVector::UpVector;
+	const FVector YawAxis = GetSafeLocalGimbalAxis();
+	FVector PitchAxis = GimbalAxisPitch.GetSafeNormal();
+	if (PitchAxis.IsNearlyZero()
+		|| FMath::Abs(FVector::DotProduct(PitchAxis, LocalUp)) > 0.95f
+		|| FMath::Abs(FVector::DotProduct(PitchAxis, YawAxis)) > 0.90f)
+	{
+		const FVector Fallback = FVector::CrossProduct(LocalUp, YawAxis).GetSafeNormal();
+		PitchAxis = Fallback.IsNearlyZero() ? FVector::RightVector : Fallback;
+	}
+	return PitchAxis;
+}
+
+FVector UThrusterComponent::GetSafeWorldGimbalAxis() const
+{
+	return GetGimbalPivotWorldTransform().TransformVectorNoScale(GetSafeLocalGimbalAxis()).GetSafeNormal();
+}
+
+FVector UThrusterComponent::GetSafeWorldPitchGimbalAxis() const
+{
+	return GetGimbalPivotWorldTransform().TransformVectorNoScale(GetSafeLocalPitchGimbalAxis()).GetSafeNormal();
+}
+
+FQuat UThrusterComponent::GetCombinedLocalGimbalQuatForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const
+{
+	const FQuat YawQuat(GetSafeLocalGimbalAxis(), FMath::DegreesToRadians(YawGimbalDeg));
+	const FQuat PitchQuat(GetSafeLocalPitchGimbalAxis(), FMath::DegreesToRadians(PitchGimbalDeg));
+	return PitchQuat * YawQuat;
+}
+
+FVector UThrusterComponent::GetThrustVectorForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const
+{
+	const FQuat CombinedLocalQuat = GetCombinedLocalGimbalQuatForAnglesDeg(YawGimbalDeg, PitchGimbalDeg);
+	const FVector LocalDir = CombinedLocalQuat.RotateVector(FVector::UpVector);
+	return GetGimbalPivotWorldTransform().TransformVectorNoScale(LocalDir).GetSafeNormal();
+}
+
+FVector UThrusterComponent::GetThrustVectorForAngleDeg(float GimbalAngleDeg) const
+{
+	return GetThrustVectorForAnglesDeg(GimbalAngleDeg, CurrentPitchGimbalAngle);
 }
 
 FVector UThrusterComponent::GetCurrentThrustVector() const
 {
-    FVector Up = GetUpVector();
-    FVector WorldAxis = GetComponentTransform().TransformVectorNoScale(GimbalAxis).GetSafeNormal();
+	return GetThrustVectorForAnglesDeg(CurrentGimbalAngle, CurrentPitchGimbalAngle);
+}
 
-    // If axis is parallel to Up, rotating Up around it yields no tilt.
-    // Provide a safe, perpendicular fallback so thrust-vector debugging reflects actual intended gimbal tilt.
-    if (WorldAxis.IsNearlyZero() || FMath::Abs(FVector::DotProduct(WorldAxis, Up)) > 0.95f)
-    {
-        const FVector Fallback = FVector::CrossProduct(Up, GetForwardVector()).GetSafeNormal();
-        WorldAxis = Fallback.IsNearlyZero() ? GetRightVector() : Fallback;
-    }
+FVector UThrusterComponent::GetThrustApplicationWorldLocationForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const
+{
+	const FTransform PivotWorld = GetGimbalPivotWorldTransform();
+	if (ResolvedThrustCenterOffsetFromPivot.IsNearlyZero())
+	{
+		return PivotWorld.GetLocation();
+	}
+	const FQuat CombinedLocalQuat = GetCombinedLocalGimbalQuatForAnglesDeg(YawGimbalDeg, PitchGimbalDeg);
+	const FVector RotatedOffsetFromPivot = CombinedLocalQuat.RotateVector(ResolvedThrustCenterOffsetFromPivot);
+	return PivotWorld.TransformPositionNoScale(RotatedOffsetFromPivot);
+}
 
-    return Up.RotateAngleAxis(CurrentGimbalAngle, WorldAxis);
+FVector UThrusterComponent::GetThrustApplicationWorldLocation() const
+{
+	return GetThrustApplicationWorldLocationForAnglesDeg(CurrentGimbalAngle, CurrentPitchGimbalAngle);
+}
+
+void UThrusterComponent::SetGimbalTargets(float YawAlpha, float PitchAlpha)
+{
+	TargetGimbalAlpha = FMath::Clamp(YawAlpha, -1.f, 1.f);
+	TargetPitchGimbalAlpha = FMath::Clamp(PitchAlpha, -1.f, 1.f);
+
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		ReplicatedGimbalTarget = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((TargetGimbalAlpha + 1.f) * 127.5f), 0, 255));
+		ReplicatedPitchGimbalTarget = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((TargetPitchGimbalAlpha + 1.f) * 127.5f), 0, 255));
+	}
 }
 
 void UThrusterComponent::SetGimbalTarget(float TargetAlpha)
 {
-    TargetGimbalAlpha = FMath::Clamp(TargetAlpha, -1.f, 1.f);
+	SetGimbalTargets(TargetAlpha, TargetPitchGimbalAlpha);
+}
 
-    if (GetOwnerRole() == ROLE_Authority)
-    {
-        ReplicatedGimbalTarget = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((TargetGimbalAlpha + 1.f) * 127.5f), 0, 255));
-    }
+void UThrusterComponent::SetPitchGimbalTarget(float PitchAlpha)
+{
+	SetGimbalTargets(TargetGimbalAlpha, PitchAlpha);
+}
+
+void UThrusterComponent::SyncGimbalAnglesFromAlphas(float AppliedYawAlpha, float AppliedPitchAlpha)
+{
+	TargetGimbalAlpha = FMath::Clamp(AppliedYawAlpha, -1.f, 1.f);
+	TargetPitchGimbalAlpha = FMath::Clamp(AppliedPitchAlpha, -1.f, 1.f);
+	CurrentGimbalAngle = TargetGimbalAlpha * MaxGimbalAngle;
+	CurrentPitchGimbalAngle = TargetPitchGimbalAlpha * MaxPitchGimbalAngle;
+
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		ReplicatedGimbalTarget = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((TargetGimbalAlpha + 1.f) * 127.5f), 0, 255));
+		ReplicatedPitchGimbalTarget = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt((TargetPitchGimbalAlpha + 1.f) * 127.5f), 0, 255));
+	}
+
+	if (!bIsDetached)
+	{
+		UpdateVisualGimbalPresentation();
+	}
+}
+
+void UThrusterComponent::SyncGimbalAngleFromAlpha(float AppliedAlpha)
+{
+	SyncGimbalAnglesFromAlphas(AppliedAlpha, TargetPitchGimbalAlpha);
+}
+
+float UThrusterComponent::GetEffectiveThrustAuthorityNormalized() const
+{
+	if (!IsOperational())
+	{
+		return 0.f;
+	}
+	if (!bScaleMaxThrustWithHealth)
+	{
+		return 1.f;
+	}
+	const float MinFrac = FMath::Clamp(MinDegradedThrustFraction, 0.f, 1.f);
+	return FMath::Lerp(MinFrac, 1.f, FMath::Clamp(CurrentHealth, 0.f, 1.f));
 }
 
 float UThrusterComponent::GetAppliedThrust(float Throttle) const
 {
-    if (!IsOperational()) return 0.f;
-    return FMath::Clamp(Throttle, -1.f, 1.f) * MaxThrust;
+	if (!IsOperational())
+	{
+		return 0.f;
+	}
+	return FMath::Clamp(Throttle, -1.f, 1.f) * MaxThrust * GetEffectiveThrustAuthorityNormalized();
+}
+
+bool UThrusterComponent::OwnsHitComponent(UPrimitiveComponent* HitComp) const
+{
+	if (!HitComp)
+	{
+		return false;
+	}
+	if (ThrusterAssemblyActor && ThrusterAssemblyActor->ThrusterPhysicsBody == HitComp)
+	{
+		return true;
+	}
+	return (LinkedMesh && LinkedMesh == HitComp)
+		|| (CollisionProxy && CollisionProxy == HitComp);
 }
 
 void UThrusterComponent::ApplyNormalizedDamage(float NormalizedAmount, FVector ImpulseDir, float RawDamage, FVector HitLocation)
 {
-    if (bIsDetached) return;
+	if (bIsDetached)
+	{
+		return;
+	}
 
-    if (CachedParentMesh)
-    {
-        CachedParentMesh->AddImpulseAtLocation(ImpulseDir * DamageImpulseStrength, HitLocation);
-    }
+	UPrimitiveComponent* HullBody = CachedHullBody ? CachedHullBody : ResolveAuthoritativeHullBody();
+	if (HullBody && HullBody->IsSimulatingPhysics())
+	{
+		HullBody->AddImpulseAtLocation(ImpulseDir * DamageImpulseStrength, HitLocation);
+	}
 
-    if (GetOwnerRole() == ROLE_Authority)
-    {
-        const float DamageToApply = (RawDamage > 0.f) ? RawDamage : (FMath::Max(0.f, NormalizedAmount) * MaxHealth);
-        TakeThrusterDamage(DamageToApply);
-    }
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		const float DamageToApply = (RawDamage > 0.f) ? RawDamage : (FMath::Max(0.f, NormalizedAmount) * MaxHealth);
+		TakeThrusterDamage(DamageToApply);
+	}
 }
 
 void UThrusterComponent::TakeThrusterDamage(float Damage)
 {
-    if (bIsDetached || Damage <= 0.f) return;
+	if (bIsDetached || Damage <= 0.f)
+	{
+		return;
+	}
 
-    const float PreHealth = Health;
-    Health = FMath::Clamp(Health - Damage, 0.f, FMath::Max(MaxHealth, KINDA_SMALL_NUMBER));
+	const float PreHealth = Health;
+	Health = FMath::Clamp(Health - Damage, 0.f, FMath::Max(MaxHealth, KINDA_SMALL_NUMBER));
 
-    if (Health <= 0.f)
-    {
-        DetachAndFallFromPreHealth(PreHealth);
-        return;
-    }
+	if (Health <= 0.f)
+	{
+		DetachAndFallFromPreHealth(PreHealth);
+		return;
+	}
 
-    RefreshNormalizedHealth();
+	RefreshNormalizedHealth();
 }
 
 void UThrusterComponent::DetachAndFall()
 {
-    DetachAndFallFromPreHealth(Health);
+	DetachAndFallFromPreHealth(Health);
 }
 
 void UThrusterComponent::FailThruster()
 {
-    if (GetOwnerRole() < ROLE_Authority || bIsDetached) return;
+	if (GetOwnerRole() < ROLE_Authority || bIsDetached)
+	{
+		return;
+	}
 
-    bIsDetached = true;
-    Health = 0.f;
-    RefreshNormalizedHealth();
+	bIsDetached = true;
+	Health = 0.f;
+	RefreshNormalizedHealth();
 }
 
 void UThrusterComponent::DetachAndFallFromPreHealth(float PreDetachHealthForSmokeLatch)
 {
-    if (GetOwnerRole() < ROLE_Authority || bIsDetached) return;
+	if (GetOwnerRole() < ROLE_Authority || bIsDetached)
+	{
+		return;
+	}
 
-    const float HalfHp = MaxHealth * 0.5f;
-    const bool bKeepSmokeOnDebris =
-        ReplicatedSmokeActive
-        || (PreDetachHealthForSmokeLatch > KINDA_SMALL_NUMBER
-            && PreDetachHealthForSmokeLatch <= HalfHp + KINDA_SMALL_NUMBER);
+	const float HalfHp = MaxHealth * 0.5f;
+	const bool bKeepSmokeOnDebris =
+		ReplicatedSmokeActive
+		|| (PreDetachHealthForSmokeLatch > KINDA_SMALL_NUMBER
+			&& PreDetachHealthForSmokeLatch <= HalfHp + KINDA_SMALL_NUMBER);
 
-    bIsDetached = true;
-    Health = 0.f;
-    ReplicatedSmokeActive = bKeepSmokeOnDebris;
+	bIsDetached = true;
+	Health = 0.f;
+	ReplicatedSmokeActive = bKeepSmokeOnDebris;
 
-    RefreshNormalizedHealth();
-    OnRep_bIsDetached();
+	RefreshNormalizedHealth();
+
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		UPrimitiveComponent* HullBody = CachedHullBody ? CachedHullBody : ResolveAuthoritativeHullBody();
+		FVector PointVelocity = GetOwner() ? GetOwner()->GetVelocity() : FVector::ZeroVector;
+		if (HullBody)
+		{
+			const FVector HullVel = HullBody->GetPhysicsLinearVelocity();
+			const FVector HullOmegaRad = FMath::DegreesToRadians(HullBody->GetPhysicsAngularVelocityInDegrees());
+			const FVector HullCOM = HullBody->GetCenterOfMass();
+			const FVector AssemblyCOM = ThrusterAssemblyActor->ThrusterPhysicsBody
+				? ThrusterAssemblyActor->ThrusterPhysicsBody->GetCenterOfMass()
+				: ThrusterAssemblyActor->GetActorLocation();
+			const FVector RadiusFromCOM = AssemblyCOM - HullCOM;
+			PointVelocity = HullVel + FVector::CrossProduct(HullOmegaRad, RadiusFromCOM);
+		}
+
+		const FVector AwayFromDrone = (ThrusterAssemblyActor->GetActorLocation() - (GetOwner() ? GetOwner()->GetActorLocation() : FVector::ZeroVector)).GetSafeNormal();
+		const FVector ExtraImpulse = AwayFromDrone * DetachExtraImpulseStrength;
+		const FVector RandomSpinDeg(FMath::RandRange(-35.f, 35.f), FMath::RandRange(-35.f, 35.f), FMath::RandRange(-20.f, 20.f));
+
+		ThrusterAssemblyActor->ReleaseConstraintAndDetach(PointVelocity, ExtraImpulse, RandomSpinDeg);
+		ThrusterAssemblyActor->SetSmokeActive(ReplicatedSmokeActive);
+	}
+	else if (LinkedMesh)
+	{
+		const FVector ParentVelocity = GetOwner() ? GetOwner()->GetVelocity() : FVector::ZeroVector;
+		LinkedMesh->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
+		LinkedMesh->SetSimulatePhysics(true);
+		if (!bLockCollisionSettings)
+		{
+			LinkedMesh->SetCollisionProfileName(TEXT("PhysicsActor"));
+		}
+		LinkedMesh->SetPhysicsLinearVelocity(ParentVelocity);
+		LinkedMesh->AddAngularImpulseInDegrees(
+			FVector(FMath::RandRange(-20, 20), FMath::RandRange(-20, 20), 10.f),
+			NAME_None,
+			true);
+	}
+
+	ApplySmokeVfxActive(ReplicatedSmokeActive);
 }
 
-// ---------------------------------------------------------------------------
-// OnRep_bIsDetached
-// Visually separates the thruster arm mesh and gives it physics.
-// GUARD: must only run when bIsDetached is actually true.
-// Without the guard, any spurious replication callback (e.g. listen-server
-// PIE initial-state sync) would detach the mesh on a fully healthy thruster.
-// ---------------------------------------------------------------------------
 void UThrusterComponent::OnRep_bIsDetached()
 {
-    // Safety guard — do nothing if the thruster is actually healthy.
-    // This prevents spurious replication callbacks from detaching the mesh.
-    if (!bIsDetached) return;
+	if (!bIsDetached)
+	{
+		return;
+	}
 
-    if (CollisionProxy)
-    {
-        CollisionProxy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-        CollisionProxy->SetVisibility(false);
-    }
+	if (CollisionProxy)
+	{
+		CollisionProxy->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		CollisionProxy->SetVisibility(false);
+	}
 
-    if (!LinkedMesh)
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ThrusterAssemblyActor->SetSmokeActive(ReplicatedSmokeActive);
+	}
+	else
+	{
+		ApplySmokeVfxActive(ReplicatedSmokeActive);
+	}
+}
+
+void UThrusterComponent::OnRep_ThrusterAssemblyActor()
+{
+    if (!ThrusterAssemblyActor || !IsValid(ThrusterAssemblyActor))
     {
-        ApplySmokeVfxActive(ReplicatedSmokeActive);
         return;
     }
 
-    const FVector ParentVelocity = GetOwner() ? GetOwner()->GetVelocity() : FVector::ZeroVector;
+    ConfigureAssemblyPresentation();
 
-    //TODO : either create fake copy debris or see if detaching small mass is fine
-    LinkedMesh->DetachFromComponent(FDetachmentTransformRules::KeepWorldTransform);
-    //LinkedMesh->SetVisibility(false);
+    DisableLegacyPawnComponentsForAssembly();
 
-    LinkedMesh->SetSimulatePhysics(true);
-    LinkedMesh->SetCollisionProfileName(TEXT("PhysicsActor"));
-    LinkedMesh->SetPhysicsLinearVelocity(ParentVelocity);
-    LinkedMesh->AddAngularImpulseInDegrees(
-        FVector(FMath::RandRange(-20, 20), FMath::RandRange(-20, 20), 10.f),
-        NAME_None,
-        true);
+    UpdateVisualGimbalPresentation();
 
-    ApplySmokeVfxActive(ReplicatedSmokeActive);
+    ThrusterAssemblyActor->SetSmokeActive(ReplicatedSmokeActive);
 }
 
 void UThrusterComponent::OnRep_ReplicatedGimbalTarget()
 {
-    TargetGimbalAlpha = (static_cast<float>(ReplicatedGimbalTarget) / 127.5f) - 1.f;
+	TargetGimbalAlpha = (static_cast<float>(ReplicatedGimbalTarget) / 127.5f) - 1.f;
+}
+
+void UThrusterComponent::OnRep_ReplicatedPitchGimbalTarget()
+{
+	TargetPitchGimbalAlpha = (static_cast<float>(ReplicatedPitchGimbalTarget) / 127.5f) - 1.f;
 }
 
 void UThrusterComponent::OnRep_ReplicatedSmokeActive()
 {
-    ApplySmokeVfxActive(ReplicatedSmokeActive);
+	ApplySmokeVfxActive(ReplicatedSmokeActive);
 }
 
-// ---------------------------------------------------------------------------
-// ResetForTraining
-// Called at the start of every training episode.
-// Must unconditionally restore the linked mesh to its attached, visible state.
-// Uses a fallback parent chain so re-attachment succeeds even when
-// OriginalLinkedMeshParent was not cached (e.g. first spawn before BeginPlay).
-// ---------------------------------------------------------------------------
 void UThrusterComponent::ResetForTraining()
 {
-    // --- Clear detach state before health/smoke so smoke logic sees an attached thruster. ---
-    bIsDetached = false;
+	bIsDetached = false;
+	TargetGimbalAlpha = 0.0f;
+	CurrentGimbalAngle = 0.0f;
+	TargetPitchGimbalAlpha = 0.0f;
+	CurrentPitchGimbalAngle = 0.0f;
+	ReplicatedGimbalTarget = 127;
+	ReplicatedPitchGimbalTarget = 127;
+	ReplicatedSmokeActive = false;
 
-    // --- Restore health ---
-    Health = MaxHealth;
-    RefreshNormalizedHealth();
+	Health = MaxHealth;
+	RefreshNormalizedHealth();
 
-    // --- Unconditionally restore LinkedMesh ---
-    // We do NOT gate this on bWasDetached. If the mesh is detached, physics-simulating,
-    // or hidden for ANY reason, this block corrects it. This makes the reset robust
-    // against the following failure modes:
-    //   • Spurious OnRep_bIsDetached call detached the mesh before the guard was added.
-    //   • OriginalLinkedMeshParent was null on first spawn (Construction Script timing).
-    //   • Any other editor/PIE edge case that touched mesh state unexpectedly.
-    if (LinkedMesh)
-    {
-        // Stop physics and reset collision so the mesh is a passive visual again.
-        LinkedMesh->SetSimulatePhysics(false);
-        LinkedMesh->SetCollisionProfileName(TEXT("NoCollision"));
-        LinkedMesh->SetHiddenInGame(false);
-        LinkedMesh->SetVisibility(true);
+	UPrimitiveComponent* HullBody = CachedHullBody ? CachedHullBody : ResolveAuthoritativeHullBody();
 
-        // Re-attach if the mesh is currently detached from the hierarchy.
-        // Prefer the cached original parent; fall back to the owner's root component
-        // if OriginalLinkedMeshParent is null (first spawn before BeginPlay caches it).
-        if (!LinkedMesh->GetAttachParent())
-        {
-            USceneComponent* ReattachTarget = OriginalLinkedMeshParent;
-            if (!ReattachTarget && GetOwner())
-            {
-                ReattachTarget = GetOwner()->GetRootComponent();
-            }
+	if (bUseConstrainedAssemblyActor && GetOwner() && GetOwner()->HasAuthority())
+	{
+		ResolveThrustCenterOffsetFromPivot();
+		if (!ThrusterAssemblyActor || !IsValid(ThrusterAssemblyActor))
+		{
+			SpawnOrSyncThrusterAssembly();
+		}
+		else
+		{
+			ThrusterAssemblyActor->ResetAssemblyToMount(HullBody, GetAssemblyBodyWorldTransform(), AssemblyMassKg, AssemblyCollisionExtentCm);
+		}
+		DisableLegacyPawnComponentsForAssembly();
+	}
+	else
+	{
+		if (LinkedMesh)
+		{
+			LinkedMesh->SetSimulatePhysics(false);
+			if (!bLockCollisionSettings)
+			{
+				LinkedMesh->SetCollisionProfileName(TEXT("NoCollision"));
+			}
+			LinkedMesh->SetHiddenInGame(false);
+			LinkedMesh->SetVisibility(true);
 
-            if (ReattachTarget)
-            {
-                LinkedMesh->AttachToComponent(
-                    ReattachTarget,
-                    FAttachmentTransformRules::SnapToTargetNotIncludingScale);
-            }
-        }
+			if (!LinkedMesh->GetAttachParent())
+			{
+				USceneComponent* ReattachTarget = OriginalLinkedMeshParent;
+				if (!ReattachTarget && GetOwner())
+				{
+					ReattachTarget = GetOwner()->GetRootComponent();
+				}
+				if (ReattachTarget)
+				{
+					LinkedMesh->AttachToComponent(
+						ReattachTarget,
+						FAttachmentTransformRules::SnapToTargetNotIncludingScale);
+				}
+			}
 
-        // Restore the authored relative transform if the cache is valid.
-        if (bInitialMeshRotCached)
-        {
-            LinkedMesh->SetRelativeTransform(InitialLinkedMeshRelativeTransform);
-        }
-    }
+			if (bInitialMeshRotCached)
+			{
+				LinkedMesh->SetRelativeTransform(InitialLinkedMeshRelativeTransform);
+			}
+		}
 
-    // --- Restore collision proxy ---
-    if (CollisionProxy && CollisionProxy != LinkedMesh)
-    {
-        CollisionProxy->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
-        CollisionProxy->SetVisibility(false); // always hidden in game
-    }
+		if (CollisionProxy && CollisionProxy != LinkedMesh)
+		{
+			if (!bLockCollisionSettings)
+			{
+				CollisionProxy->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+			}
+			CollisionProxy->SetVisibility(false);
+		}
+	}
 
-    // --- Re-enable tick & visibility ---
-    // Dynamically spawned drones may have the root thruster component hidden,
-    // which culls all attached meshes even if LinkedMesh->SetVisibility(true) is called.
-    SetVisibility(true, false);
-    SetActive(true);
-    SetComponentTickEnabled(true);
+	UpdateVisualGimbalPresentation();
+	SetVisibility(true, false);
+	SetActive(true);
+	SetComponentTickEnabled(true);
 }
 
 void UThrusterComponent::RefreshNormalizedHealth()
 {
-    const float SafeMaxHealth = FMath::Max(MaxHealth, KINDA_SMALL_NUMBER);
-    CurrentHealth = FMath::Clamp(Health / SafeMaxHealth, 0.f, 1.f);
-    if (GetOwner() && GetOwner()->HasAuthority())
-    {
-        UpdateSmokeVfxFromHealth();
-    }
+	const float SafeMaxHealth = FMath::Max(MaxHealth, KINDA_SMALL_NUMBER);
+	CurrentHealth = FMath::Clamp(Health / SafeMaxHealth, 0.f, 1.f);
+	if (GetOwner() && GetOwner()->HasAuthority())
+	{
+		UpdateSmokeVfxFromHealth();
+	}
 }
 
 void UThrusterComponent::UpdateSmokeVfxFromHealth()
 {
-    if (GetOwnerRole() != ROLE_Authority)
-    {
-        return;
-    }
+	if (GetOwnerRole() != ROLE_Authority)
+	{
+		return;
+	}
 
-    const float HalfHp = MaxHealth * 0.5f;
-    bool bWantSmoke = false;
+	const float HalfHp = MaxHealth * 0.5f;
+	bool bWantSmoke = false;
 
-    if (!bIsDetached)
-    {
-        bWantSmoke = Health > KINDA_SMALL_NUMBER && Health <= HalfHp + KINDA_SMALL_NUMBER;
-    }
-    else
-    {
-        // Debris: keep smoke if it was latched at detach (follows LinkedMesh children).
-        bWantSmoke = ReplicatedSmokeActive;
-    }
+	if (!bIsDetached)
+	{
+		bWantSmoke = Health > KINDA_SMALL_NUMBER && Health <= HalfHp + KINDA_SMALL_NUMBER;
+	}
+	else
+	{
+		bWantSmoke = ReplicatedSmokeActive;
+	}
 
-    ReplicatedSmokeActive = bWantSmoke;
-    ApplySmokeVfxActive(bWantSmoke);
+	ReplicatedSmokeActive = bWantSmoke;
+	ApplySmokeVfxActive(bWantSmoke);
 }
 
 void UThrusterComponent::ApplySmokeVfxActive(bool bEnable)
 {
-    if (!SmokeNiagaraComponent)
-    {
-        return;
-    }
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ThrusterAssemblyActor->SetSmokeActive(bEnable);
+	}
 
-    if (!bEnable)
-    {
-        SmokeNiagaraComponent->DeactivateImmediate();
-        SmokeNiagaraComponent->SetActive(false, true);
-        return;
-    }
+	if (!SmokeNiagaraComponent)
+	{
+		return;
+	}
 
-    SmokeNiagaraComponent->SetActive(true, true);
+	if (bUseConstrainedAssemblyActor && ThrusterAssemblyActor)
+	{
+		SmokeNiagaraComponent->DeactivateImmediate();
+		SmokeNiagaraComponent->SetActive(false, true);
+		return;
+	}
+
+	if (!bEnable)
+	{
+		SmokeNiagaraComponent->DeactivateImmediate();
+		SmokeNiagaraComponent->SetActive(false, true);
+		return;
+	}
+
+	SmokeNiagaraComponent->SetActive(true, true);
 }

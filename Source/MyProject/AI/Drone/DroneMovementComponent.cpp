@@ -1,409 +1,672 @@
 #include "DroneMovementComponent.h"
 #include "DronePawn.h"
+#include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "PhysicsEngine/BodyInstance.h"
-#include "Algo/Sort.h"
-
+#include "DrawDebugHelpers.h"
 
 UDroneMovementComponent::UDroneMovementComponent()
 {
-    PrimaryComponentTick.bCanEverTick = true;
-    PrimaryComponentTick.bStartWithTickEnabled = true;
-    PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.TickGroup = TG_PrePhysics;
+	InitFixedSlotArray();
+}
+
+void UDroneMovementComponent::InitFixedSlotArray()
+{
+	if (ThrusterStates.Num() == DroneSchemaConstants::NumThrusterSlots)
+	{
+		return;
+	}
+
+	ThrusterStates.SetNum(DroneSchemaConstants::NumThrusterSlots);
+	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		ThrusterStates[i] = FDroneThrusterState();
+		ThrusterStates[i].SlotId = FDroneControlContract::IndexToSlot(i);
+		ThrusterStates[i].YawSign = 1.f;
+		ThrusterStates[i].PitchSign = 1.f;
+	}
+}
+
+UPrimitiveComponent* UDroneMovementComponent::ResolvePhysicsBody() const
+{
+	if (const ADronePawn* DronePawn = Cast<ADronePawn>(GetOwner()))
+	{
+		return DronePawn->GetPhysicsBody();
+	}
+	return GetOwner() ? Cast<UPrimitiveComponent>(GetOwner()->GetRootComponent()) : nullptr;
 }
 
 void UDroneMovementComponent::BeginPlay()
 {
-    Super::BeginPlay();
+	Super::BeginPlay();
 
-    APawn* OwnerPawn = Cast<APawn>(GetOwner());
-    if (OwnerPawn)
-    {
-        RootPrim = Cast<UPrimitiveComponent>(OwnerPawn->GetRootComponent());
+	InitFixedSlotArray();
+	RootPrim = ResolvePhysicsBody();
 
-        if (RootPrim)
-        {
-            // Prevent Chaos from putting the drone body to sleep after low-velocity contact.
-            // A sleeping body ignores AddForceAtLocation entirely — appearing as "frozen thrust".
-            // SleepFamily=Custom + Multiplier=0 tells the Chaos solver this body never sleeps.
-            if (FBodyInstance* BI = RootPrim->GetBodyInstance())
-            {
-                BI->bStartAwake = true;
-                BI->SleepFamily  = ESleepFamily::Custom;
-                BI->CustomSleepThresholdMultiplier = 0.f; // Never sleep
-            }
-        }
-        // gather thrusters in templated style
-        TArray<UThrusterComponent*> comps;
-        OwnerPawn->GetComponents<UThrusterComponent>(comps);
-        // Keep a deterministic slot ordering so action/thruster mapping stays stable.
-        Algo::Sort(comps, [](const UThrusterComponent* A, const UThrusterComponent* B)
-        {
-            if (!A || !B) return A != nullptr;
-            return A->GetName() < B->GetName();
-        });
+	if (RootPrim)
+	{
+		if (FBodyInstance* BI = RootPrim->GetBodyInstance())
+		{
+			BI->bStartAwake = true;
+			BI->SleepFamily = ESleepFamily::Custom;
+			BI->CustomSleepThresholdMultiplier = 0.f;
+		}
+	}
 
-        for (UThrusterComponent* thr : comps)
-        {
-            if (thr)
-            {
-                FDroneThrusterState state;
-                state.Component = thr;
-                ThrusterStates.Add(state);
-            }
-        }
-
-        // Ensure internal arrays are aligned with thruster count.
-        ResyncDesiredArrays();
-
-        // Auto-detect yaw contributions based on geometry
-        FVector Com = RootPrim ? RootPrim->GetCenterOfMass() : FVector::ZeroVector;
-        for (int32 i = 0; i < ThrusterStates.Num(); i++)
-        {
-            UThrusterComponent* Thr = ThrusterStates[i].Component;
-            if (!Thr) continue;
-
-            FVector LeverArm = Thr->GetComponentLocation() - Com;
-            FVector TestAxis = Thr->GetComponentTransform().TransformVectorNoScale(Thr->GimbalAxis);
-            FVector TiltedThrust = Thr->GetUpVector().RotateAngleAxis(10.f, TestAxis);
-            FVector Torque = FVector::CrossProduct(LeverArm, TiltedThrust);
-            ThrusterStates[i].YawSign = (Torque.Z > 0.f) ? 1.0f : -1.0f;
-        }
-    }
+	ValidateAndBuildSlotTable();
 }
 
-void UDroneMovementComponent::TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction *ThisTickFunction)
+bool UDroneMovementComponent::ValidateAndBuildSlotTable()
 {
-    Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	InitFixedSlotArray();
+	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		ThrusterStates[i].Component = nullptr;
+		ThrusterStates[i].SlotId = FDroneControlContract::IndexToSlot(i);
+	}
 
-    if (!RootPrim)
-    {
-        return;
-    }
+	AActor* Owner = GetOwner();
+	if (!Owner)
+	{
+		bHasValidFourSlotLayout = false;
+		return false;
+	}
 
-    APawn* OwnerPawn = Cast<APawn>(GetOwner());
-    if (!OwnerPawn || !OwnerPawn->HasAuthority())
-    {
-        // Thruster gimbal / throttle visuals are replicated from authority. Local movement
-        // uses non-replicated desired inputs — running this on clients stomps replicated state.
-        return;
-    }
+	TArray<UThrusterComponent*> Comps;
+	Owner->GetComponents<UThrusterComponent>(Comps);
 
-    if (bEnableAngularRateClamp)
-    {
-        FVector AngVelDeg = RootPrim->GetPhysicsAngularVelocityInDegrees();
-        AngVelDeg.X = FMath::Clamp(AngVelDeg.X, -MaxPitchRollRateDegPerSec, MaxPitchRollRateDegPerSec);
-        AngVelDeg.Y = FMath::Clamp(AngVelDeg.Y, -MaxPitchRollRateDegPerSec, MaxPitchRollRateDegPerSec);
-        AngVelDeg.Z = FMath::Clamp(AngVelDeg.Z, -MaxYawRateDegPerSec, MaxYawRateDegPerSec);
-        RootPrim->SetPhysicsAngularVelocityInDegrees(AngVelDeg);
-    }
+	bool bHasDuplicateOrInvalid = false;
+	for (UThrusterComponent* Thr : Comps)
+	{
+		if (!Thr)
+		{
+			continue;
+		}
 
-    ApplyThrusterForces();
+		const EDroneThrusterSlot ResolvedSlot = Thr->GetResolvedSlotId();
+		const int32 SlotIdx = FDroneControlContract::SlotToIndex(ResolvedSlot);
+		if (SlotIdx == INDEX_NONE)
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("[DroneMovement] Thruster '%s' on '%s' could not resolve a valid slot (FL/FR/BL/BR). Set SlotId explicitly."),
+				*Thr->GetName(), *Owner->GetName());
+			bHasDuplicateOrInvalid = true;
+			continue;
+		}
 
-    // Speed compliance is enforced through RL reward signal only (SpeedTrap penalty +
-    // SpeedOverBudget observation). No artificial drag or counter-forces are applied here —
-    // the NN must learn to self-regulate throttle/gimbal to respect speed limits.
+		if (ThrusterStates[SlotIdx].Component != nullptr)
+		{
+			UE_LOG(LogTemp, Error,
+				TEXT("[DroneMovement] Duplicate thruster slot %s on '%s': '%s' conflicts with '%s'!"),
+				*FDroneControlContract::SlotToShortName(ResolvedSlot).ToString(),
+				*Owner->GetName(),
+				*Thr->GetName(),
+				*ThrusterStates[SlotIdx].Component->GetName());
+			bHasDuplicateOrInvalid = true;
+			continue;
+		}
+
+		ThrusterStates[SlotIdx].Component = Thr;
+	}
+
+	int32 MissingCount = 0;
+	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		if (ThrusterStates[i].Component == nullptr)
+		{
+			MissingCount++;
+			if (!bLoggedLayoutError)
+			{
+				UE_LOG(LogTemp, Error,
+					TEXT("[DroneMovement] Missing thruster slot %s on '%s'. Slot left inactive without shifting remaining channels."),
+					*FDroneControlContract::SlotToShortName(FDroneControlContract::IndexToSlot(i)).ToString(),
+					*Owner->GetName());
+			}
+		}
+	}
+
+	bHasValidFourSlotLayout = (!bHasDuplicateOrInvalid && MissingCount == 0);
+	if (!bHasValidFourSlotLayout)
+	{
+		bLoggedLayoutError = true;
+	}
+
+	UpdateYawSigns();
+	ResyncDesiredArrays();
+	return bHasValidFourSlotLayout;
 }
 
+void UDroneMovementComponent::UpdateYawSigns()
+{
+	if (!RootPrim)
+	{
+		RootPrim = ResolvePhysicsBody();
+	}
+
+	const FVector Com = RootPrim ? RootPrim->GetCenterOfMass() : FVector::ZeroVector;
+	const FVector BodyForward = RootPrim
+		? RootPrim->GetForwardVector()
+		: (GetOwner() ? GetOwner()->GetActorForwardVector() : FVector::ForwardVector);
+
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		UThrusterComponent* Thr = ThrusterStates[i].Component;
+		if (!Thr)
+		{
+			ThrusterStates[i].YawSign = 1.f;
+			ThrusterStates[i].PitchSign = 1.f;
+			continue;
+		}
+
+		const FVector LeverArm = Thr->GetThrustApplicationWorldLocation() - Com;
+		const FVector TestAxis = Thr->GetSafeWorldGimbalAxis();
+		const FVector TiltedThrust = Thr->GetUpVector().RotateAngleAxis(10.f, TestAxis);
+		const FVector Torque = FVector::CrossProduct(LeverArm, TiltedThrust);
+		ThrusterStates[i].YawSign = (Torque.Z >= 0.f) ? 1.0f : -1.0f;
+
+		const FVector PitchAxis = Thr->GetSafeWorldPitchGimbalAxis();
+		const FVector TiltedPitchThrust = Thr->GetUpVector().RotateAngleAxis(10.f, PitchAxis);
+		ThrusterStates[i].PitchSign = (FVector::DotProduct(TiltedPitchThrust, BodyForward) >= 0.f) ? 1.0f : -1.0f;
+	}
+}
+
+void UDroneMovementComponent::TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+
+	if (!RootPrim)
+	{
+		RootPrim = ResolvePhysicsBody();
+	}
+	if (!RootPrim)
+	{
+		return;
+	}
+
+	APawn* OwnerPawn = Cast<APawn>(GetOwner());
+	if (!OwnerPawn || !OwnerPawn->HasAuthority())
+	{
+		return;
+	}
+
+	if (bEnableAngularRateClamp)
+	{
+		FVector AngVelDeg = RootPrim->GetPhysicsAngularVelocityInDegrees();
+		AngVelDeg.X = FMath::Clamp(AngVelDeg.X, -MaxPitchRollRateDegPerSec, MaxPitchRollRateDegPerSec);
+		AngVelDeg.Y = FMath::Clamp(AngVelDeg.Y, -MaxPitchRollRateDegPerSec, MaxPitchRollRateDegPerSec);
+		AngVelDeg.Z = FMath::Clamp(AngVelDeg.Z, -MaxYawRateDegPerSec, MaxYawRateDegPerSec);
+		RootPrim->SetPhysicsAngularVelocityInDegrees(AngVelDeg);
+	}
+
+	ApplyThrusterForces();
+}
 
 void UDroneMovementComponent::RegisterThruster(UThrusterComponent* Thruster)
 {
-    if (Thruster)
-    {
-        bool bExists = false;
-        for (const FDroneThrusterState& State : ThrusterStates)
-        {
-            if (State.Component == Thruster)
-            {
-                bExists = true;
-                break;
-            }
-        }
+	if (!Thruster)
+	{
+		return;
+	}
 
-        if (!bExists)
-        {
-            FDroneThrusterState state;
-            state.Component = Thruster;
-            ThrusterStates.Add(state);
-            ResyncDesiredArrays();
-        }
-    }
+	InitFixedSlotArray();
+	const int32 SlotIdx = FDroneControlContract::SlotToIndex(Thruster->GetResolvedSlotId());
+	if (SlotIdx == INDEX_NONE)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[DroneMovement] RegisterThruster rejected '%s': unresolved slot."), *Thruster->GetName());
+		return;
+	}
+
+	if (ThrusterStates[SlotIdx].Component == Thruster)
+	{
+		UpdateYawSigns();
+		return;
+	}
+
+	if (ThrusterStates[SlotIdx].Component != nullptr && ThrusterStates[SlotIdx].Component != Thruster)
+	{
+		UE_LOG(LogTemp, Error, TEXT("[DroneMovement] RegisterThruster duplicate slot %s: '%s' vs '%s'."),
+			*FDroneControlContract::SlotToShortName(FDroneControlContract::IndexToSlot(SlotIdx)).ToString(),
+			*Thruster->GetName(),
+			*ThrusterStates[SlotIdx].Component->GetName());
+		bHasValidFourSlotLayout = false;
+		return;
+	}
+
+	ThrusterStates[SlotIdx].Component = Thruster;
+	UpdateYawSigns();
+
+	int32 Populated = GetPopulatedThrusterCount();
+	bHasValidFourSlotLayout = (Populated == DroneSchemaConstants::NumThrusterSlots);
+}
+
+int32 UDroneMovementComponent::GetPopulatedThrusterCount() const
+{
+	int32 Count = 0;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		if (State.Component != nullptr)
+		{
+			Count++;
+		}
+	}
+	return Count;
+}
+
+UThrusterComponent* UDroneMovementComponent::GetThrusterBySlot(EDroneThrusterSlot Slot) const
+{
+	return GetThrusterBySlotIndex(FDroneControlContract::SlotToIndex(Slot));
+}
+
+UThrusterComponent* UDroneMovementComponent::GetThrusterBySlotIndex(int32 SlotIndex) const
+{
+	if (SlotIndex >= 0 && SlotIndex < ThrusterStates.Num())
+	{
+		return ThrusterStates[SlotIndex].Component;
+	}
+	return nullptr;
+}
+
+bool UDroneMovementComponent::IsSlotOperational(int32 SlotIndex) const
+{
+	const UThrusterComponent* Thr = GetThrusterBySlotIndex(SlotIndex);
+	return Thr != nullptr && Thr->IsOperational();
+}
+
+float UDroneMovementComponent::GetSlotEffectiveAuthority(int32 SlotIndex) const
+{
+	const UThrusterComponent* Thr = GetThrusterBySlotIndex(SlotIndex);
+	return Thr ? Thr->GetEffectiveThrustAuthorityNormalized() : 0.f;
+}
+
+void UDroneMovementComponent::GetThrusterOperationalStates(TArray<float>& OutAuthorities) const
+{
+	OutAuthorities.Reset(DroneSchemaConstants::NumThrusterSlots);
+	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		OutAuthorities.Add(GetSlotEffectiveAuthority(i));
+	}
+}
+
+FVector UDroneMovementComponent::GetSlotLastAppliedForceWorld(int32 SlotIndex) const
+{
+	if (SlotIndex >= 0 && SlotIndex < ThrusterStates.Num())
+	{
+		return ThrusterStates[SlotIndex].LastAppliedForceWorld;
+	}
+	return FVector::ZeroVector;
+}
+
+float UDroneMovementComponent::ComputeHoverTrimThrottle(bool* bOutHoverFeasible) const
+{
+	float SystemMassKg = 4.0f;
+	if (const ADronePawn* Drone = Cast<ADronePawn>(GetOwner()))
+	{
+		SystemMassKg = Drone->GetTotalCoupledSystemMassKg();
+	}
+	else if (RootPrim)
+	{
+		SystemMassKg = RootPrim->GetMass();
+	}
+
+	const float GravityMag = GetWorld() ? FMath::Abs(GetWorld()->GetGravityZ()) : DroneSchemaConstants::DefaultGravityCmS2;
+
+	float TotalVerticalMaxThrust = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		const UThrusterComponent* Thr = State.Component;
+		if (Thr && Thr->IsOperational())
+		{
+			const float UpAlignment = FMath::Max(0.f, Thr->GetUpVector().Z);
+			TotalVerticalMaxThrust += Thr->MaxThrust * Thr->GetEffectiveThrustAuthorityNormalized() * UpAlignment;
+		}
+	}
+
+	return FDroneControlContract::ComputeHoverTrimThrottle(SystemMassKg, GravityMag, TotalVerticalMaxThrust, bOutHoverFeasible);
 }
 
 void UDroneMovementComponent::ResyncDesiredArrays()
 {
-    int32 Count = ThrusterStates.Num();
-    for (int32 i = 0; i < Count; ++i)
-    {
-        ThrusterStates[i].DesiredThrottle = 0.f;
-        ThrusterStates[i].DesiredGimbalTarget = 0.f;
-        ThrusterStates[i].CurrentThrottle = 0.f;
-        ThrusterStates[i].CurrentGimbalTarget = 0.f;
-        if (ThrusterStates[i].YawSign == 0.f)
-        {
-            ThrusterStates[i].YawSign = 1.f;
-        }
-    }
+	InitFixedSlotArray();
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		ThrusterStates[i].DesiredThrottle = 0.f;
+		ThrusterStates[i].DesiredGimbalTarget = 0.f;
+		ThrusterStates[i].DesiredPitchGimbalTarget = 0.f;
+		ThrusterStates[i].CurrentThrottle = 0.f;
+		ThrusterStates[i].CurrentGimbalTarget = 0.f;
+		ThrusterStates[i].CurrentPitchGimbalTarget = 0.f;
+		ThrusterStates[i].LastAppliedForceWorld = FVector::ZeroVector;
+		ThrusterStates[i].LastAppliedForceWorldLocation = FVector::ZeroVector;
+		if (ThrusterStates[i].YawSign == 0.f)
+		{
+			ThrusterStates[i].YawSign = 1.f;
+		}
+		if (ThrusterStates[i].PitchSign == 0.f)
+		{
+			ThrusterStates[i].PitchSign = 1.f;
+		}
+	}
 }
 
 void UDroneMovementComponent::ResetMovementState()
 {
+	InitFixedSlotArray();
 	DesiredYaw = 0.f;
+	DesiredPitch = 0.f;
 	bExplicitGimbalTargets = false;
-	
-	for (FDroneThrusterState& State : ThrusterStates)   
-	{
-		//State.DesiredThrottle = 0.1f; // Pre-spool to hover baseline
-		//State.DesiredGimbalTarget = 0.f;
-		//State.CurrentThrottle = 0.1f; // Instant spool to prevent gravity drop on spawn
-		//State.CurrentGimbalTarget = 0.f;
+	bManualTestOverride = false;
 
-		// Restore thruster health, clear bIsDetached, re-attach any debris mesh,
-		// and re-enable the component tick so the episodic reset is fully clean.
-		// Without this, thrusters disabled by DetachAndFall remain dead permanently.
+	for (FDroneThrusterState& State : ThrusterStates)
+	{
 		if (State.Component)
 		{
 			State.Component->ResetForTraining();
 		}
 	}
+
+	const float HoverTrim = ComputeHoverTrimThrottle();
+	for (FDroneThrusterState& State : ThrusterStates)
+	{
+		const bool bOp = State.Component && State.Component->IsOperational();
+		const float NeutralThrottle = bOp ? HoverTrim : 0.f;
+		State.DesiredThrottle = NeutralThrottle;
+		State.CurrentThrottle = NeutralThrottle;
+		State.DesiredGimbalTarget = 0.f;
+		State.CurrentGimbalTarget = 0.f;
+		State.DesiredPitchGimbalTarget = 0.f;
+		State.CurrentPitchGimbalTarget = 0.f;
+		State.LastAppliedForceWorld = FVector::ZeroVector;
+		State.LastAppliedForceWorldLocation = FVector::ZeroVector;
+	}
 }
 
 void UDroneMovementComponent::SetDesiredThrottles(const TArray<float>& Throttles)
 {
-    // preserve current gimbal targets while updating throttle values
-    for (int32 i = 0; i < ThrusterStates.Num(); ++i)
-    {
-        ThrusterStates[i].DesiredThrottle = (i < Throttles.Num()) ? FMath::Clamp(Throttles[i], 0.f, 1.f) : 0.f;
-    }
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		const float Raw = (i < Throttles.Num()) ? Throttles[i] : 0.f;
+		ThrusterStates[i].DesiredThrottle = FMath::IsFinite(Raw) ? FMath::Clamp(Raw, 0.f, 1.f) : 0.f;
+	}
 }
 
 void UDroneMovementComponent::SetDesiredGimbalTargets(const TArray<float>& GimbalTargets)
 {
-    // preserve current throttle values while updating gimbal targets
-    for (int32 i = 0; i < ThrusterStates.Num(); ++i)
-    {
-        ThrusterStates[i].DesiredGimbalTarget = (i < GimbalTargets.Num()) ? FMath::Clamp(GimbalTargets[i], -1.f, 1.f) : 0.f;
-    }
-    bExplicitGimbalTargets = true;
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		const float Raw = (i < GimbalTargets.Num()) ? GimbalTargets[i] : 0.f;
+		ThrusterStates[i].DesiredGimbalTarget = FMath::IsFinite(Raw) ? FMath::Clamp(Raw, -1.f, 1.f) : 0.f;
+	}
+	bExplicitGimbalTargets = true;
+}
+
+void UDroneMovementComponent::SetDesiredPitchGimbalTargets(const TArray<float>& PitchGimbalTargets)
+{
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		const float Raw = (i < PitchGimbalTargets.Num()) ? PitchGimbalTargets[i] : 0.f;
+		ThrusterStates[i].DesiredPitchGimbalTarget = FMath::IsFinite(Raw) ? FMath::Clamp(Raw, -1.f, 1.f) : 0.f;
+	}
+	bExplicitGimbalTargets = true;
 }
 
 void UDroneMovementComponent::ClearDesiredGimbalTargets()
 {
-    for (FDroneThrusterState& state : ThrusterStates)
-    {
-        state.DesiredGimbalTarget = 0.f;
-    }
-    bExplicitGimbalTargets = false;
+	for (FDroneThrusterState& State : ThrusterStates)
+	{
+		State.DesiredGimbalTarget = 0.f;
+		State.DesiredPitchGimbalTarget = 0.f;
+	}
+	bExplicitGimbalTargets = false;
 }
 
 void UDroneMovementComponent::SetYawInput(float Yaw)
 {
-    DesiredYaw = FMath::Clamp(Yaw, -1.f, 1.f);
-    bExplicitGimbalTargets = false;
+	DesiredYaw = FMath::IsFinite(Yaw) ? FMath::Clamp(Yaw, -1.f, 1.f) : 0.f;
+	bExplicitGimbalTargets = false;
+}
+
+void UDroneMovementComponent::SetPitchInput(float Pitch)
+{
+	DesiredPitch = FMath::IsFinite(Pitch) ? FMath::Clamp(Pitch, -1.f, 1.f) : 0.f;
+	bExplicitGimbalTargets = false;
 }
 
 void UDroneMovementComponent::ApplyThrusterForces()
 {
-    if (!RootPrim) return;
+	if (!RootPrim || !GetWorld())
+	{
+		return;
+	}
 
-    // Wake the physics body if Chaos put it to sleep after a landing/collision.
-    // WakeRigidBody() is a cheap no-op when the body is already awake, so calling
-    // it unconditionally every frame is safe and ensures AddForceAtLocation is never discarded.
-    RootPrim->WakeRigidBody();
+	RootPrim->WakeRigidBody();
 
-    float DeltaTime = GetWorld()->GetDeltaSeconds();
+	const float DeltaTime = GetWorld()->GetDeltaSeconds();
+	LastForceApplicationTimestampSec = GetWorld()->GetTimeSeconds();
 
-    for (int32 i = 0; i < ThrusterStates.Num(); ++i)
-    {
-        FDroneThrusterState& state = ThrusterStates[i];
-        UThrusterComponent* thr = state.Component;
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		FDroneThrusterState& State = ThrusterStates[i];
+		UThrusterComponent* Thr = State.Component;
 
-        // No force from missing, detached, or dead thrusters (IsOperational == !bIsDetached && CurrentHealth > 0).
-        if (!thr || !thr->IsOperational())
-        {
-            state.CurrentThrottle = 0.f;
-            state.CurrentGimbalTarget = 0.f;
-            if (thr && thr->IsActive())
-            {
-                thr->SetActive(false);
-                thr->SetVisibility(false, true);
-            }
-            continue;
-        }
+		if (!Thr || !Thr->IsOperational())
+		{
+			State.CurrentThrottle = 0.f;
+			State.CurrentGimbalTarget = 0.f;
+			State.CurrentPitchGimbalTarget = 0.f;
+			State.LastAppliedForceWorld = FVector::ZeroVector;
+			State.LastAppliedForceWorldLocation = FVector::ZeroVector;
+			if (Thr && Thr->IsActive())
+			{
+				Thr->SetActive(false);
+				Thr->SetVisibility(false, true);
+			}
+			continue;
+		}
 
-        float desiredGimbal = bExplicitGimbalTargets ? state.DesiredGimbalTarget : DesiredYaw * state.YawSign;
+		const float DesiredYawGimbal = bExplicitGimbalTargets ? State.DesiredGimbalTarget : DesiredYaw * State.YawSign;
+		const float DesiredPitchGimbal = bExplicitGimbalTargets ? State.DesiredPitchGimbalTarget : DesiredPitch * State.PitchSign;
 
-        if (bInstantThrusterActuatorResponse)
-        {
-            state.CurrentThrottle = state.DesiredThrottle;
-            state.CurrentGimbalTarget = desiredGimbal;
-        }
-        else
-        {
-            float SafeInterpSpeed = (ThrusterInterpSpeed <= 0.01f) ? 15.f : ThrusterInterpSpeed;
-            state.CurrentGimbalTarget = FMath::FInterpTo(state.CurrentGimbalTarget, desiredGimbal, DeltaTime, GimbalInterpSpeed);
-            state.CurrentThrottle = FMath::FInterpTo(state.CurrentThrottle, state.DesiredThrottle, DeltaTime, SafeInterpSpeed);
-        }
+		if (bInstantThrusterActuatorResponse)
+		{
+			State.CurrentThrottle = State.DesiredThrottle;
+			State.CurrentGimbalTarget = DesiredYawGimbal;
+			State.CurrentPitchGimbalTarget = DesiredPitchGimbal;
+			Thr->SyncGimbalAnglesFromAlphas(State.CurrentGimbalTarget, State.CurrentPitchGimbalTarget);
+		}
+		else
+		{
+			const float SafeInterpSpeed = (ThrusterInterpSpeed <= 0.01f) ? 15.f : ThrusterInterpSpeed;
+			State.CurrentGimbalTarget = FMath::FInterpTo(State.CurrentGimbalTarget, DesiredYawGimbal, DeltaTime, GimbalInterpSpeed);
+			State.CurrentPitchGimbalTarget = FMath::FInterpTo(State.CurrentPitchGimbalTarget, DesiredPitchGimbal, DeltaTime, GimbalInterpSpeed);
+			State.CurrentThrottle = FMath::FInterpTo(State.CurrentThrottle, State.DesiredThrottle, DeltaTime, SafeInterpSpeed);
+			Thr->SetGimbalTargets(State.CurrentGimbalTarget, State.CurrentPitchGimbalTarget);
+		}
 
-        // Keep ThrusterComponent's gimbal state updated for replicated visuals/meshes.
-        thr->SetGimbalTarget(state.CurrentGimbalTarget);
+		const float ThrustVal = Thr->GetAppliedThrust(State.CurrentThrottle);
+		const float AppliedYawDeg = State.CurrentGimbalTarget * FMath::Max(Thr->MaxGimbalAngle, 0.0f);
+		const float AppliedPitchDeg = State.CurrentPitchGimbalTarget * FMath::Max(Thr->MaxPitchGimbalAngle, 0.0f);
 
-        const float thrustVal = thr->GetAppliedThrust(state.CurrentThrottle);
+		// Force direction AND force application point (thruster circle center relative to hinge pivot)
+		// both derive strictly from the stationary pivot transform + numeric gimbal angles.
+		const FVector ForceDir = Thr->GetThrustVectorForAnglesDeg(AppliedYawDeg, AppliedPitchDeg);
+		const FVector ForceOrigin = Thr->GetThrustApplicationWorldLocationForAnglesDeg(AppliedYawDeg, AppliedPitchDeg);
+		const FVector Force = ForceDir * ThrustVal;
 
-        // IMPORTANT: Use the movement-resolved gimbal command directly for physics.
-        // This avoids relying on ThrusterComponent's internal tick order/interp for force direction,
-        // which can make gimbal appear ineffective during training.
-        const float MaxGimbalDeg = FMath::Max(thr->MaxGimbalAngle, 0.0f);
-        const float AppliedGimbalDeg = state.CurrentGimbalTarget * MaxGimbalDeg;
-        const FVector BaseUp = thr->GetUpVector();
-        const FVector WorldGimbalAxis = thr->GetComponentTransform().TransformVectorNoScale(thr->GimbalAxis).GetSafeNormal();
+		State.LastAppliedForceWorld = Force;
+		State.LastAppliedForceWorldLocation = ForceOrigin;
+		RootPrim->AddForceAtLocation(Force, ForceOrigin);
 
-        // If the gimbal axis is (nearly) parallel to thrust direction, rotating "Up" around it yields no tilt.
-        // Fall back to a perpendicular axis so gimbal commands produce an observable thrust-vector change.
-        FVector SafeGimbalAxis = WorldGimbalAxis.IsNearlyZero() ? thr->GetRightVector() : WorldGimbalAxis;
-        const float AxisUpDot = FMath::Abs(FVector::DotProduct(SafeGimbalAxis, BaseUp));
-        if (AxisUpDot > 0.95f)
-        {
-            const FVector Fallback = FVector::CrossProduct(BaseUp, thr->GetForwardVector()).GetSafeNormal();
-            SafeGimbalAxis = Fallback.IsNearlyZero() ? thr->GetRightVector() : Fallback;
-            if (bDrawDebugForces)
-            {
-                UE_LOG(LogTemp, Warning, TEXT("[GimbalAxisFixup] Thruster=%s AxisUpDot=%.2f UsingFallbackAxis"),
-                    *thr->GetName(), AxisUpDot);
-            }
-        }
-        const FVector ForceDir = BaseUp.RotateAngleAxis(AppliedGimbalDeg, SafeGimbalAxis);
-        const FVector force = ForceDir * thrustVal;
-
-        RootPrim->AddForceAtLocation(force, thr->GetComponentLocation());
-
-        if (bDrawDebugForces)
-        {
-            DrawDebugLine(GetWorld(), thr->GetComponentLocation(), thr->GetComponentLocation() + force * 0.1f, FColor::Yellow, false, 0.05f, 0, 2.0f);
-        }
-
-        //UE_LOG(LogTemp, Warning, TEXT("Motor %d applying Thrust: %.3f (gimbal=%.3f)"), i, state.CurrentThrottle, state.CurrentGimbalTarget);
-    }
+		if (bDrawDebugForces)
+		{
+			DrawDebugSphere(GetWorld(), Thr->GetGimbalPivotWorldTransform().GetLocation(), 5.f, 8, FColor::Cyan, false, 0.05f, 0, 1.5f);
+			DrawDebugSphere(GetWorld(), ForceOrigin, 6.f, 8, FColor::Green, false, 0.05f, 0, 1.5f);
+			DrawDebugLine(GetWorld(), ForceOrigin, ForceOrigin + Force * 0.1f, FColor::Yellow, false, 0.05f, 0, 2.0f);
+		}
+	}
 }
 
 void UDroneMovementComponent::ApplyYawControl(float YawInput)
 {
-    // Function functionality assumed by centralized smoothing inside ApplyThrusterForces.
-    // Retained for API compatibility if blueprints invoke it.
+	// Retained for Blueprint API compatibility; centralized in ApplyThrusterForces.
 }
 
 FString UDroneMovementComponent::GetThrusterOrderSignature() const
 {
-    FString Signature;
-    for (int32 i = 0; i < ThrusterStates.Num(); ++i)
-    {
-        const UThrusterComponent* Thr = ThrusterStates[i].Component;
-        const FString Name = Thr ? Thr->GetName() : TEXT("null");
-        if (i > 0)
-        {
-            Signature += TEXT("|");
-        }
-        Signature += Name;
-    }
-    return Signature;
+	FString Signature;
+	const FTransform BodyWorld = RootPrim ? RootPrim->GetComponentTransform() : FTransform::Identity;
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
+	{
+		const UThrusterComponent* Thr = ThrusterStates[i].Component;
+		const FString SlotStr = FDroneControlContract::SlotToShortName(FDroneControlContract::IndexToSlot(i)).ToString();
+		if (i > 0)
+		{
+			Signature += TEXT("|");
+		}
+		if (Thr)
+		{
+			const FVector LocalMount = BodyWorld.InverseTransformPositionNoScale(Thr->GetComponentLocation());
+			Signature += FString::Printf(TEXT("%s:%s(%.0f,%.0f,%.0f)"),
+				*SlotStr, *Thr->GetName(), LocalMount.X, LocalMount.Y, LocalMount.Z);
+		}
+		else
+		{
+			Signature += FString::Printf(TEXT("%s:MISSING"), *SlotStr);
+		}
+	}
+	return Signature;
+}
+
+void UDroneMovementComponent::GetCurrentActuatorState(TArray<float>& OutThrottles, TArray<float>& OutYawGimbals, TArray<float>& OutPitchGimbals) const
+{
+	OutThrottles.Reset();
+	OutYawGimbals.Reset();
+	OutPitchGimbals.Reset();
+
+	OutThrottles.Reserve(ThrusterStates.Num());
+	OutYawGimbals.Reserve(ThrusterStates.Num());
+	OutPitchGimbals.Reserve(ThrusterStates.Num());
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		const UThrusterComponent* Thr = State.Component;
+		if (!Thr || !Thr->IsOperational())
+		{
+			OutThrottles.Add(0.f);
+			OutYawGimbals.Add(0.f);
+			OutPitchGimbals.Add(0.f);
+		}
+		else
+		{
+			OutThrottles.Add(FMath::Clamp(State.CurrentThrottle, 0.f, 1.f));
+			OutYawGimbals.Add(FMath::Clamp(State.CurrentGimbalTarget, -1.f, 1.f));
+			OutPitchGimbals.Add(FMath::Clamp(State.CurrentPitchGimbalTarget, -1.f, 1.f));
+		}
+	}
 }
 
 void UDroneMovementComponent::GetCurrentActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const
 {
-    OutThrottles.Reset();
-    OutGimbals.Reset();
+	TArray<float> UnusedPitch;
+	GetCurrentActuatorState(OutThrottles, OutGimbals, UnusedPitch);
+}
 
-    OutThrottles.Reserve(ThrusterStates.Num());
-    OutGimbals.Reserve(ThrusterStates.Num());
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        const UThrusterComponent* Thr = State.Component;
-        if (!Thr || !Thr->IsOperational())
-        {
-            OutThrottles.Add(0.f);
-            OutGimbals.Add(0.f);
-        }
-        else
-        {
-            OutThrottles.Add(FMath::Clamp(State.CurrentThrottle, 0.f, 1.f));
-            OutGimbals.Add(FMath::Clamp(State.CurrentGimbalTarget, -1.f, 1.f));
-        }
-    }
+void UDroneMovementComponent::GetDesiredActuatorState(TArray<float>& OutThrottles, TArray<float>& OutYawGimbals, TArray<float>& OutPitchGimbals) const
+{
+	OutThrottles.Reset();
+	OutYawGimbals.Reset();
+	OutPitchGimbals.Reset();
+
+	OutThrottles.Reserve(ThrusterStates.Num());
+	OutYawGimbals.Reserve(ThrusterStates.Num());
+	OutPitchGimbals.Reserve(ThrusterStates.Num());
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		const UThrusterComponent* Thr = State.Component;
+		if (!Thr || !Thr->IsOperational())
+		{
+			OutThrottles.Add(0.f);
+			OutYawGimbals.Add(0.f);
+			OutPitchGimbals.Add(0.f);
+		}
+		else
+		{
+			OutThrottles.Add(FMath::Clamp(State.DesiredThrottle, 0.f, 1.f));
+			OutYawGimbals.Add(FMath::Clamp(State.DesiredGimbalTarget, -1.f, 1.f));
+			OutPitchGimbals.Add(FMath::Clamp(State.DesiredPitchGimbalTarget, -1.f, 1.f));
+		}
+	}
 }
 
 void UDroneMovementComponent::GetDesiredActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const
 {
-    OutThrottles.Reset();
-    OutGimbals.Reset();
-
-    OutThrottles.Reserve(ThrusterStates.Num());
-    OutGimbals.Reserve(ThrusterStates.Num());
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        const UThrusterComponent* Thr = State.Component;
-        if (!Thr || !Thr->IsOperational())
-        {
-            OutThrottles.Add(0.f);
-            OutGimbals.Add(0.f);
-        }
-        else
-        {
-            OutThrottles.Add(FMath::Clamp(State.DesiredThrottle, 0.f, 1.f));
-            OutGimbals.Add(FMath::Clamp(State.DesiredGimbalTarget, -1.f, 1.f));
-        }
-    }
+	TArray<float> UnusedPitch;
+	GetDesiredActuatorState(OutThrottles, OutGimbals, UnusedPitch);
 }
 
 float UDroneMovementComponent::GetAverageAbsDesiredThrottle() const
 {
-    if (ThrusterStates.Num() == 0) return 0.f;
-    float Sum = 0.f;
-    int32 Count = 0;
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        Sum += FMath::Abs(FMath::Clamp(State.DesiredThrottle, 0.f, 1.f));
-        Count++;
-    }
-    return (Count > 0) ? (Sum / Count) : 0.f;
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.DesiredThrottle, 0.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
 }
 
 float UDroneMovementComponent::GetAverageAbsCurrentThrottle() const
 {
-    if (ThrusterStates.Num() == 0) return 0.f;
-    float Sum = 0.f;
-    int32 Count = 0;
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        Sum += FMath::Abs(FMath::Clamp(State.CurrentThrottle, 0.f, 1.f));
-        Count++;
-    }
-    return (Count > 0) ? (Sum / Count) : 0.f;
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.CurrentThrottle, 0.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
 }
 
 float UDroneMovementComponent::GetAverageAbsDesiredGimbal() const
 {
-    if (ThrusterStates.Num() == 0) return 0.f;
-    float Sum = 0.f;
-    int32 Count = 0;
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        Sum += FMath::Abs(FMath::Clamp(State.DesiredGimbalTarget, -1.f, 1.f));
-        Count++;
-    }
-    return (Count > 0) ? (Sum / Count) : 0.f;
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.DesiredGimbalTarget, -1.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
 }
 
 float UDroneMovementComponent::GetAverageAbsCurrentGimbal() const
 {
-    if (ThrusterStates.Num() == 0) return 0.f;
-    float Sum = 0.f;
-    int32 Count = 0;
-    for (const FDroneThrusterState& State : ThrusterStates)
-    {
-        Sum += FMath::Abs(FMath::Clamp(State.CurrentGimbalTarget, -1.f, 1.f));
-        Count++;
-    }
-    return (Count > 0) ? (Sum / Count) : 0.f;
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.CurrentGimbalTarget, -1.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
 }
 
+float UDroneMovementComponent::GetAverageAbsDesiredPitchGimbal() const
+{
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.DesiredPitchGimbalTarget, -1.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
+}
 
+float UDroneMovementComponent::GetAverageAbsCurrentPitchGimbal() const
+{
+	if (ThrusterStates.Num() == 0) return 0.f;
+	float Sum = 0.f;
+	for (const FDroneThrusterState& State : ThrusterStates)
+	{
+		Sum += FMath::Abs(FMath::Clamp(State.CurrentPitchGimbalTarget, -1.f, 1.f));
+	}
+	return Sum / static_cast<float>(ThrusterStates.Num());
+}

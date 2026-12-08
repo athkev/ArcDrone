@@ -2,199 +2,311 @@
 
 #include "CoreMinimal.h"
 #include "Components/SceneComponent.h"
+#include "DroneControlContract.h"
 #include "ThrusterComponent.generated.h"
 
+class ADroneThrusterAssembly;
 class UPrimitiveComponent;
 class UStaticMeshComponent;
 class UNiagaraComponent;
+class UNiagaraSystem;
 
 UCLASS(ClassGroup=(Custom), BlueprintType, Blueprintable, ShowCategories=(Transform, Mobility), meta=(BlueprintSpawnableComponent))
 class MYPROJECT_API UThrusterComponent : public USceneComponent
 {
-    GENERATED_BODY()
+	GENERATED_BODY()
 
 public:
-    UThrusterComponent();
+	UThrusterComponent();
 
-    virtual void BeginPlay() override;
-    virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	virtual void BeginPlay() override;
+	virtual void TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
+	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 
-    /** Mesh that visually represents this thruster and is detached on failure.
-     *  Set Collision Presets to NoCollision — this mesh is purely visual.
-     *  Gimbal rotation is applied to this mesh every tick.
-     *
-     *  HOW TO ASSIGN (same workflow as Collision Proxy):
-     *  1. Open the Blueprint's Construction Script.
-     *  2. Drag the ThrusterComponent from the Components panel onto the graph.
-     *  3. Drag the PropellerMesh component from the Components panel onto the graph.
-     *  4. From the ThrusterComponent node, drag out a wire and search
-     *     "Set Linked Mesh" — connect the PropellerMesh reference to its input pin. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
-    UStaticMeshComponent* LinkedMesh = nullptr;
+	/** Explicit stable slot ID for this thruster (FL, FR, BL, BR). Auto resolves from component name. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
+	EDroneThrusterSlot SlotId = EDroneThrusterSlot::Auto;
 
-    /** Explicit callable — same underlying operation as the auto-generated
-     *  "Set Linked Mesh" property setter, but also re-arms the gimbal cache.
-     *  Both nodes work identically from the Construction Script. */
-    UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
-    void SetLinkedMesh(UStaticMeshComponent* InMesh);
+	UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
+	EDroneThrusterSlot GetResolvedSlotId() const;
 
-    /** Assign looping smoke Niagara component from Construction Script (Auto Activate off in editor). */
-    UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
-    void SetThrusterSmokeVfx(UNiagaraComponent* InNiagaraComp);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
+	bool bUseConstrainedAssemblyActor = true;
 
-    /** Alias for Set Thruster Smoke Vfx (older Blueprint graphs). */
-    UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
-    void SetThrusterVfx(UNiagaraComponent* InNiagaraComp);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
+	TSubclassOf<ADroneThrusterAssembly> ThrusterAssemblyClass;
 
-    /** Optional invisible collision-only primitive (e.g. a hidden sphere) placed at the
-     *  thruster's physical location for projectile hit-detection.
-     *  Assign in the Blueprint — set Hidden In Game = true, Collision Preset = PhysicsBody block.
-     *  This component does NOT rotate and has no physics simulation. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
-    UPrimitiveComponent* CollisionProxy = nullptr;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly", meta = (ClampMin = "0.05"))
+	float AssemblyMassKg = 1.0f;
 
-    /**
-     * Returns the current direction of thrust in world space.
-     * This accounts for the gimbal rotation.
-     */
-    UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
-    FVector GetCurrentThrustVector() const;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
+	FVector AssemblyCollisionExtentCm = FVector(12.f, 12.f, 8.f);
 
-    /** Set the target gimbal percentage [-1, 1]. */
-    void SetGimbalTarget(float TargetAlpha);
+	// -------------------------------------------------------------------------
+	// Easy Pivot & Thruster-Center Force Origin Setup
+	// -------------------------------------------------------------------------
 
-    /** Maximum force this thruster can apply (Newtons) */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
-    float MaxThrust = 1000.0f;
+	/**
+	 * When true (default), this ThrusterComponent's own origin in the Blueprint viewport IS the gimbal hinge pivot
+	 * (just place Comp_Thruster* at the hinge joint). GimbalPivotLocalOffset adds on top if non-zero.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	bool bUseComponentOriginAsGimbalPivot = true;
 
-    /** Raw health pool used for damage and detachment. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
-    float MaxHealth = 50.0f;
+	/** Optional fine offset (cm) in ThrusterComponent local space from component origin to the hinge pivot. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	FVector GimbalPivotLocalOffset = FVector::ZeroVector;
 
-    /** Current raw health points. */
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Thruster")
-    float Health = 50.0f;
+	/** Optional explicit SceneComponent/Arrow placed at the gimbal hinge pivot (overrides component origin if set). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	USceneComponent* OptionalGimbalPivotComponent = nullptr;
 
-    /** Current operational health [0,1] */
-    UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Thruster")
-    float CurrentHealth = 1.0f;
+	UFUNCTION(BlueprintCallable, Category = "Drone|Gimbal|Pivot")
+	void SetGimbalPivotComponent(USceneComponent* InPivotComp);
 
-    /** Impulse applied when this thruster is hit. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
-    float DamageImpulseStrength = 5000.0f;
+	/**
+	 * When true (default), automatically detects the center of the thruster/circle from LinkedMesh's
+	 * static-mesh bounding-box center (or CollisionProxy bounds) relative to the hinge pivot.
+	 * Thrust force is applied at that circle center, swinging around the hinge pivot!
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	bool bAutoDetectThrustCenterFromVisualMesh = true;
 
-    /** Axis around which the thruster rotates in Component Space. Default is Forward (Roll). */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
-    FVector GimbalAxis = FVector(1.f, 0.f, 0.f);
+	/**
+	 * Manual offset (cm) in pivot-local space from the hinge pivot to the thruster/circle center
+	 * (used when bAutoDetectThrustCenterFromVisualMesh is false or no mesh/proxy is assigned).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	FVector ThrustCenterLocalOffsetFromPivot = FVector::ZeroVector;
 
-    /** Max rotation in degrees. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
-    float MaxGimbalAngle = 15.0f;
+	/** Optional explicit SceneComponent/Arrow placed at the thruster/circle center (overrides auto-detect if set). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Pivot")
+	USceneComponent* OptionalThrustCenterComponent = nullptr;
 
-    /** Speed of the gimbal servo in degrees per second. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
-    float GimbalInterpSpeed = 300.0f;
+	UFUNCTION(BlueprintCallable, Category = "Drone|Gimbal|Pivot")
+	void SetThrustCenterComponent(USceneComponent* InCenterComp);
 
-    /** Looping smoke Niagara: parent under LinkedMesh so it stays on the debris when detached. Auto Activate off. On when attached and Health <= half MaxHealth; keeps playing on debris if it was on at detach. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX")
-    UNiagaraComponent* SmokeNiagaraComponent = nullptr;
+	/** Effective resolved offset (cm) from the hinge pivot to the thruster/circle center where force is applied. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Drone|Gimbal|Pivot")
+	FVector ResolvedThrustCenterOffsetFromPivot = FVector::ZeroVector;
 
-    /** Apply a throttle input [-1,1] to compute thrust for this frame */
-    float GetAppliedThrust(float Throttle) const;
+	/** Toggle visual gimbal pivot articulation (for performance/isolation profiling without altering physics). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	bool bEnableVisualGimbalAnimation = true;
 
-    /**
-     * Fully restores this thruster to factory-new state for the next training episode.
-     * Resets health, clears bIsDetached, re-attaches and disables physics on LinkedMesh,
-     * restores CollisionProxy, and re-enables the component tick.
-     * Safe to call even if the thruster was never damaged.
-     */
-    void ResetForTraining();
+	/** Draws debug markers for Pivot (Cyan), Thruster Circle Center (Green), and Thrust Vector (Yellow). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal|Debug")
+	bool bDrawGimbalDebug = false;
 
-    /** True if the thruster arm has physically separated from the drone body (DetachAndFall).
-     *  Only detached thrusters produce zero thrust — health damage alone does NOT cut output. */
-    UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
-    bool IsDetached() const { return bIsDetached; }
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
+	float DetachExtraImpulseStrength = 80.f;
 
-    /** True while the thruster can still generate force. */
-    UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
-    bool IsOperational() const { return !bIsDetached && CurrentHealth > 0.f; }
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, ReplicatedUsing = OnRep_ThrusterAssemblyActor, Category = "Drone|ThrusterAssembly")
+	ADroneThrusterAssembly* ThrusterAssemblyActor = nullptr;
 
-    /** Returns true if the provided hit component belongs to this thruster.
-     *  Checks both the visual LinkedMesh and the optional invisible CollisionProxy. */
-    bool OwnsHitComponent(UPrimitiveComponent* HitComp) const
-    {
-        return (LinkedMesh   && LinkedMesh   == HitComp)
-            || (CollisionProxy && CollisionProxy == HitComp);
-    }
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX")
+	UNiagaraSystem* SmokeVfxAssetOverride = nullptr;
 
-    /** Apply hit impulse and convert incoming damage into thruster health loss. */
-    void ApplyNormalizedDamage(float NormalizedAmount, FVector ImpulseDir, float RawDamage, FVector HitLocation);
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
+	UStaticMeshComponent* LinkedMesh = nullptr;
 
-    /** Directly apply raw damage to this thruster. */
-    void TakeThrusterDamage(float Damage);
+	UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
+	void SetLinkedMesh(UStaticMeshComponent* InMesh);
 
+	UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
+	void SetThrusterSmokeVfx(UNiagaraComponent* InNiagaraComp);
 
-    /** Fail the thruster with 0 throttle. */
-    void FailThruster();
+	UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
+	void SetThrusterVfx(UNiagaraComponent* InNiagaraComp);
 
-    /** Detach the linked mesh and let it fall with physics. */
-    void DetachAndFall();
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
+	UPrimitiveComponent* CollisionProxy = nullptr;
+
+	/** Stationary world transform of the hinge pivot. */
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal|Pivot")
+	FTransform GetGimbalPivotWorldTransform() const;
+
+	/** World location of the thruster/circle center for arbitrary yaw+pitch gimbal angles (deg) around the pivot. */
+	FVector GetThrustApplicationWorldLocationForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const;
+
+	/** Current world location of the thruster/circle center where thrust is applied. */
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal|Pivot")
+	FVector GetThrustApplicationWorldLocation() const;
+
+	/** Returns the safe unit Axis-1 (Yaw/Lateral) gimbal axis in pivot-local space. */
+	FVector GetSafeLocalGimbalAxis() const;
+
+	/** Returns the safe unit Axis-2 (Pitch) gimbal axis in pivot-local space (orthogonalized vs Up & Axis-1). */
+	FVector GetSafeLocalPitchGimbalAxis() const;
+
+	/** Returns the safe unit Axis-1 (Yaw/Lateral) gimbal axis in world space. */
+	FVector GetSafeWorldGimbalAxis() const;
+
+	/** Returns the safe unit Axis-2 (Pitch) gimbal axis in world space. */
+	FVector GetSafeWorldPitchGimbalAxis() const;
+
+	/** Combined local gimbal quaternion around the hinge pivot for (YawDeg, PitchDeg). */
+	FQuat GetCombinedLocalGimbalQuatForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const;
+
+	/** Computes world thrust direction for Yaw+Pitch gimbal angles (deg) from the stationary pivot frame. */
+	FVector GetThrustVectorForAnglesDeg(float YawGimbalDeg, float PitchGimbalDeg) const;
+
+	/** Backward-compatible single-angle overload (Yaw only). */
+	FVector GetThrustVectorForAngleDeg(float GimbalAngleDeg) const;
+
+	/** Returns the current direction of thrust in world space from numeric Yaw+Pitch gimbal angles. */
+	UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
+	FVector GetCurrentThrustVector() const;
+
+	/** Set both Yaw [-1,1] and Pitch [-1,1] gimbal targets. */
+	void SetGimbalTargets(float YawAlpha, float PitchAlpha);
+
+	/** Set the Yaw gimbal target [-1, 1] (preserves Pitch target). */
+	void SetGimbalTarget(float TargetAlpha);
+
+	/** Set the Pitch gimbal target [-1, 1] (preserves Yaw target). */
+	void SetPitchGimbalTarget(float PitchAlpha);
+
+	/** Immediately syncs both gimbal angles to MovementComponent's applied commands when instant actuator mode is active. */
+	void SyncGimbalAnglesFromAlphas(float AppliedYawAlpha, float AppliedPitchAlpha);
+
+	/** Backward-compatible single-axis sync. */
+	void SyncGimbalAngleFromAlpha(float AppliedAlpha);
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal")
+	float GetCurrentGimbalAngleDeg() const { return CurrentGimbalAngle; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal")
+	float GetCurrentPitchGimbalAngleDeg() const { return CurrentPitchGimbalAngle; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal")
+	float GetTargetGimbalAlpha() const { return TargetGimbalAlpha; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Gimbal")
+	float GetTargetPitchGimbalAlpha() const { return TargetPitchGimbalAlpha; }
+
+	/** Maximum force this thruster can apply (UE force units: kg*cm/s^2). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
+	float MaxThrust = 1000.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
+	float MaxHealth = 50.0f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Thruster")
+	float Health = 50.0f;
+
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category="Thruster")
+	float CurrentHealth = 1.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster|Damage")
+	bool bScaleMaxThrustWithHealth = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster|Damage", meta=(ClampMin="0.0", ClampMax="1.0"))
+	float MinDegradedThrustFraction = 0.25f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Thruster")
+	float DamageImpulseStrength = 5000.0f;
+
+	/** When true, prevents ResetForTraining and detachment from overriding LinkedMesh/CollisionProxy collision settings. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
+	bool bLockCollisionSettings = false;
+
+	/** Axis 1 (Yaw/Lateral): rotates around local Forward (X) to tilt thrust left/right. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	FVector GimbalAxis = FVector(1.f, 0.f, 0.f);
+
+	/** Axis 2 (Pitch): rotates around local Right (Y) to tilt thrust forward/back. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	FVector GimbalAxisPitch = FVector(0.f, 1.f, 0.f);
+
+	/** Max rotation in degrees for Axis 1 (Yaw/Lateral). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	float MaxGimbalAngle = 15.0f;
+
+	/** Max rotation in degrees for Axis 2 (Pitch). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	float MaxPitchGimbalAngle = 15.0f;
+
+	/** Speed of the gimbal servo in degrees per second. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Gimbal")
+	float GimbalInterpSpeed = 300.0f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX")
+	UNiagaraComponent* SmokeNiagaraComponent = nullptr;
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
+	float GetEffectiveThrustAuthorityNormalized() const;
+
+	float GetAppliedThrust(float Throttle) const;
+	void ResetForTraining();
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
+	bool IsDetached() const { return bIsDetached; }
+
+	UFUNCTION(BlueprintPure, Category = "Drone|Thruster")
+	bool IsOperational() const { return !bIsDetached && CurrentHealth > 0.f; }
+
+	bool OwnsHitComponent(UPrimitiveComponent* HitComp) const;
+	void ApplyNormalizedDamage(float NormalizedAmount, FVector ImpulseDir, float RawDamage, FVector HitLocation);
+	void TakeThrusterDamage(float Damage);
+	void FailThruster();
+	void DetachAndFall();
 
 private:
-    void DetachAndFallFromPreHealth(float PreDetachHealthForSmokeLatch);
+	void ConfigureAssemblyPresentation();
+	void ResolveThrustCenterOffsetFromPivot();
+	FTransform GetAssemblyBodyWorldTransform() const;
+	void SpawnOrSyncThrusterAssembly();
+	void DisableLegacyPawnComponentsForAssembly();
+	UPrimitiveComponent* ResolveAuthoritativeHullBody() const;
+	void DetachAndFallFromPreHealth(float PreDetachHealthForSmokeLatch);
+	void RefreshNormalizedHealth();
+	void UpdateVisualGimbalPresentation();
+	void CacheLinkedMeshTransform();
+	void UpdateSmokeVfxFromHealth();
+	void ApplySmokeVfxActive(bool bEnable);
 
-    void RefreshNormalizedHealth();
+	float CurrentGimbalAngle = 0.0f;
+	float TargetGimbalAlpha = 0.0f;
+	float CurrentPitchGimbalAngle = 0.0f;
+	float TargetPitchGimbalAlpha = 0.0f;
 
-    float CurrentGimbalAngle = 0.0f;
-    float TargetGimbalAlpha = 0.0f;
+	FQuat InitialLinkedMeshRelativeQuat = FQuat::Identity;
+	bool bInitialMeshRotCached = false;
+	bool bHasThrusterBegunPlay = false;
+	FTransform InitialLinkedMeshRelativeTransform = FTransform::Identity;
 
-    /** Captures the LinkedMesh initial relative transform for gimbal composition.
-     *  No-op if LinkedMesh is null or the cache is already valid. */
-    void CacheLinkedMeshTransform();
+	UPROPERTY()
+	USceneComponent* OriginalLinkedMeshParent = nullptr;
 
-    /** Cached initial relative rotation of LinkedMesh (its authored "zero gimbal" pose).
-     *  Stored at BeginPlay so the gimbal delta is composed on top of it every tick.
-     *  Required because LinkedMesh is a sibling of this component (both under DroneBody),
-     *  not a child, so we must preserve its authored offset rotation. */
-    FQuat InitialLinkedMeshRelativeQuat = FQuat::Identity;
-    bool  bInitialMeshRotCached = false;
-
-    /** Full authored relative transform of LinkedMesh, cached at BeginPlay.
-     *  Used by ResetForTraining() to re-attach the mesh to its original parent
-     *  after DetachAndFall() has sent it flying as debris. */
-    FTransform InitialLinkedMeshRelativeTransform = FTransform::Identity;
-
-    /** Original attach parent of LinkedMesh, cached at BeginPlay.
-     *  Required to re-attach the mesh to the correct component after DetachAndFall(). */
-    UPROPERTY()
-    USceneComponent* OriginalLinkedMeshParent = nullptr;
-
-    UPROPERTY()
-    UPrimitiveComponent* CachedParentMesh = nullptr;
-
+	UPROPERTY()
+	UPrimitiveComponent* CachedHullBody = nullptr;
 
 protected:
-    UPROPERTY(ReplicatedUsing = OnRep_bIsDetached)
-    bool bIsDetached = false;
+	UPROPERTY(ReplicatedUsing = OnRep_bIsDetached)
+	bool bIsDetached = false;
 
-    UFUNCTION()
-    void OnRep_bIsDetached();
+	UFUNCTION()
+	void OnRep_bIsDetached();
 
-    UPROPERTY(ReplicatedUsing = OnRep_ReplicatedGimbalTarget)
-    uint8 ReplicatedGimbalTarget = 127;
+	UFUNCTION()
+	void OnRep_ThrusterAssemblyActor();
 
-    UPROPERTY(ReplicatedUsing = OnRep_ReplicatedSmokeActive)
-    bool ReplicatedSmokeActive = false;
+	UPROPERTY(ReplicatedUsing = OnRep_ReplicatedGimbalTarget)
+	uint8 ReplicatedGimbalTarget = 127;
 
-    UFUNCTION()
-    void OnRep_ReplicatedGimbalTarget();
+	UPROPERTY(ReplicatedUsing = OnRep_ReplicatedPitchGimbalTarget)
+	uint8 ReplicatedPitchGimbalTarget = 127;
 
-    UFUNCTION()
-    void OnRep_ReplicatedSmokeActive();
+	UPROPERTY(ReplicatedUsing = OnRep_ReplicatedSmokeActive)
+	bool ReplicatedSmokeActive = false;
 
-    virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
+	UFUNCTION()
+	void OnRep_ReplicatedGimbalTarget();
 
-private:
-    void UpdateSmokeVfxFromHealth();
-    void ApplySmokeVfxActive(bool bEnable);
+	UFUNCTION()
+	void OnRep_ReplicatedPitchGimbalTarget();
+
+	UFUNCTION()
+	void OnRep_ReplicatedSmokeActive();
 };

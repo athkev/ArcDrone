@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "GameFramework/Pawn.h"
 #include "DroneMovementComponent.h"
+#include "DroneControlContract.h"
 #include "Sound/SoundBase.h"
 #include "DronePawn.generated.h"
 
@@ -22,6 +23,8 @@ class AController;
 class UDroneWeaponComponent;
 class ULightComponent;
 class UNiagaraComponent;
+class UDroneTelemetrySamplerComponent;
+class UDroneTelemetryDashboardWidget;
 
 UCLASS()
 class MYPROJECT_API ADronePawn : public APawn
@@ -62,6 +65,38 @@ public:
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
     float BodyDamageImpulseStrength = 5000.f;
 
+    /** Authoritative, mesh-independent physics & sensor envelope profile applied to MeshComp. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
+    FDronePhysicsProfile PhysicsProfile;
+
+    /** Returns the authoritative hull simulated physics body (MeshComp by default). */
+    UFUNCTION(BlueprintPure, Category = "Drone|Physics")
+    UPrimitiveComponent* GetPhysicsBody() const;
+
+    /** Applies PhysicsProfile mass/COM/inertia/damping overrides and validates simple collision. */
+    UFUNCTION(BlueprintCallable, Category = "Drone|Physics")
+    void ApplyPhysicsProfileCalibration(const FDronePhysicsProfile& InProfile);
+
+    /** Returns only the hull physics body's mass (kg), excluding constrained thruster assemblies. */
+    UFUNCTION(BlueprintPure, Category = "Drone|Physics")
+    float GetHullMassKg() const;
+
+    /** Returns summed mass (kg) of all currently attached thruster assembly rigid bodies. */
+    UFUNCTION(BlueprintPure, Category = "Drone|Physics")
+    float GetConnectedAssembliesMassKg() const;
+
+    /** Returns hull mass + currently attached thruster assembly masses (kg). */
+    UFUNCTION(BlueprintPure, Category = "Drone|Physics")
+    float GetTotalCoupledSystemMassKg() const;
+
+    /** Authoritative navigation/sensor clearance envelope radius (cm), independent of visual mesh bounds. */
+    UFUNCTION(BlueprintPure, Category = "Drone|Physics")
+    float GetNavigationEnvelopeRadiusCm() const;
+
+    /** Records timestamp of last policy inference update for BT/pilot diagnostics. */
+    void MarkInferenceUpdated(double WorldTimeSec);
+    double GetLastInferenceTimestampSec() const { return LastInferenceTimestampSec; }
+
     /** One-shot explosion Niagara (child of drone BP; leave Auto Activate off). Fired on all clients when body HP hits 0. */
     UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX")
     UNiagaraComponent* BodyExplosionNiagaraComponent = nullptr;
@@ -92,6 +127,23 @@ public:
    
     UFUNCTION(Exec, BlueprintCallable, Category="Testing")
     void TestYawRotation(float Direction); // Pass 1.0 for Right, -1.0 for Left
+
+    UFUNCTION(Exec, BlueprintCallable, Category="Testing")
+    void TestPitchRotation(float Direction); // Pass 1.0 for Forward Pitch, -1.0 for Backward Pitch
+
+    UFUNCTION(Exec, BlueprintCallable, Category = "Testing")
+    void TestDetachThruster(FString ThrusterSlot);
+    
+    UFUNCTION(Exec, BlueprintCallable, Category="Testing")
+    void StopManualTest();
+
+    /** Spawns/toggles the portfolio telemetry dashboard widget bound to this drone. */
+    UFUNCTION(Exec, BlueprintCallable, Category = "Drone|Telemetry")
+    void ToggleTelemetryDashboard();
+
+    /** Starts or stops CSV/JSON telemetry recording for this drone under Saved/DroneTelemetry/. */
+    UFUNCTION(Exec, BlueprintCallable, Category = "Drone|Telemetry")
+    void ToggleTelemetryRecording();
 
 public:
     // --- DECENTRALIZED BRAIN STATE ---
@@ -160,4 +212,9 @@ private:
     /** Soft speed cap set by BT tasks; 0 = no override. */
     float CommanderSpeedLimit = 0.f;
     bool bHasSpeedLimit = false;
+
+    double LastInferenceTimestampSec = -1.0;
+
+    UPROPERTY(Transient)
+    UDroneTelemetryDashboardWidget* ActiveDashboardWidget = nullptr;
 };

@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "BehaviorTree/BTTaskNode.h"
+#include "DroneNavFollowUtils.h"
 #include "BTTask_FollowPatrolSpline.generated.h"
 
 UCLASS()
@@ -15,9 +16,17 @@ public:
 protected:
 	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 	virtual void TickTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds) override;
+	virtual EBTNodeResult::Type AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 
 	UPROPERTY(EditAnywhere, Category = "Navigation")
 	float AcceptanceRadius = 200.f;
+
+	/** Grace seconds to hold hover before failing if blocked with no NavMesh route. */
+	UPROPERTY(EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.0"))
+	float BlockedGraceSeconds = 0.5f;
+
+	UPROPERTY(EditAnywhere, Category = "Navigation")
+	bool bClearLookAtOnAbort = true;
 
 	/** Speed (cm/s) at which the commanded patrol target advances along the spline. */
 	UPROPERTY(EditAnywhere, Category = "Navigation", meta = (ClampMin = "10.0", UIMin = "10.0"))
@@ -31,6 +40,9 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category = "Blackboard")
 	struct FBlackboardKeySelector TargetLocationKey;
+
+	UPROPERTY(EditAnywhere, Category = "Blackboard")
+	struct FBlackboardKeySelector NavRouteStatusKey;
 
 	UPROPERTY(EditAnywhere, Category = "Navigation")
 	float PathRebuildInterval = 1.5f;
@@ -54,9 +66,8 @@ protected:
 private:
 	/** Distance traveled by the commanded target along the active spline. */
 	float CurrentSplineDistance = 0.f;
-	TArray<FVector> CachedPathPoints;
-	int32 CurrentWaypointIndex = 0;
-	float LastPathCalculationTime = -999.f;
+	FDroneNavPathState NavPathState;
+	float BlockedElapsedSec = 0.f;
 	bool bHasInterpolatedTarget = false;
 	FVector InterpolatedTargetLocation = FVector::ZeroVector;
 };

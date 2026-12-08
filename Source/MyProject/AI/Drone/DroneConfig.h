@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "Engine/DataAsset.h"
+#include "DroneControlContract.h"
 #include "DroneConfig.generated.h"
 
 USTRUCT(BlueprintType)
@@ -401,14 +402,16 @@ public:
     UPROPERTY(EditAnywhere, Category="Training")
     float ResetSafeTime = 0.8f;
 
+    /** Default calm baseline: 0 disables wind until explicitly enabled for disturbance curriculum. */
     UPROPERTY(EditAnywhere, Category="Training")
-    float WindStrength = 800.f;
+    float WindStrength = 0.f;
 
     UPROPERTY(EditAnywhere, Category="Training")
     float WindGustInterval = 3.f;
 
+    /** Default calm baseline: 0 disables mid-episode thruster failure until baseline hover/position passes. */
     UPROPERTY(EditAnywhere, Category="Training")
-    float ThrusterFailureChancePerSecond = 0.08f;
+    float ThrusterFailureChancePerSecond = 0.0f;
 
     /** Random “impact punch” event chance per second. When it triggers, the drone receives
      *  damage + physics impulse, either to the body or to a random (non-detached) thruster. */
@@ -437,13 +440,13 @@ public:
     UPROPERTY(EditAnywhere, Category="Training|Impacts", meta=(ClampMin="0.0"))
     float ImpactPunchImpulseStrengthMultiplier = 1.0f;
 
-    /** Chance to start an episode with one operational thruster detached (forces 3-motor recovery training). */
+    /** Chance to start an episode with one operational thruster detached (default 0 for calm baseline). */
     UPROPERTY(EditAnywhere, Category="Training|Failures", meta=(ClampMin="0.0", ClampMax="1.0"))
-    float StartWithDetachedThrusterChance = 0.20f;
+    float StartWithDetachedThrusterChance = 0.0f;
 
-    /** If true, start-detach can still happen in Phase 1 (position-only). */
+    /** If true, start-detach can still happen in Phase 1 (position-only). Default false for calm baseline. */
     UPROPERTY(EditAnywhere, Category="Training|Failures")
-    bool bAllowStartDetachInPhase1 = true;
+    bool bAllowStartDetachInPhase1 = false;
 
     /** Yaw-rate hard guard (deg/s). If exceeded continuously for SpinTerminationDuration, episode truncates. */
     UPROPERTY(EditAnywhere, Category="Training|Safety", meta=(ClampMin="0"))
@@ -512,6 +515,56 @@ public:
 
     UPROPERTY(EditAnywhere, Category="Sensors")
     float DroneRadius = 200.f;
+
+    // ---------------------------------------------------------------
+    // Physics Profile & Control Contract (v2)
+    // ---------------------------------------------------------------
+
+    /** Explicit mesh-independent hull physics & sensor envelope profile. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|PhysicsProfile")
+    FDronePhysicsProfile PhysicsProfile;
+
+    /** When true, policy throttle channels [0..3] are residual commands around calibrated hover trim. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|ActionContract")
+    bool bUseHoverTrimResidualActions = true;
+
+    /** Half-range for residual throttle mapping around hover trim. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|ActionContract", meta = (ClampMin = "0.1", ClampMax = "1.0"))
+    float ResidualThrottleHalfRange = 0.55f;
+
+    /** When true, thruster max thrust scales with remaining health fraction down to MinDegradedThrustFraction. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Damage")
+    bool bScaleMaxThrustWithHealth = true;
+
+    /** Minimum fraction of MaxThrust retained at near-zero health before detachment. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Damage", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+    float MinDegradedThrustFraction = 0.25f;
+
+    /** Maximum spawn pitch/roll magnitude (deg) for Phase 1 calm baseline calibration. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Baseline", meta = (ClampMin = "0.0", ClampMax = "45.0"))
+    float BaselinePhase1MaxSpawnTiltDeg = 5.0f;
+
+    /** When true, enforces calm baseline disturbance settings during Phase 1 runs and logs warnings if overridden. */
+    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Baseline")
+    bool bEnforceCalmPhase1Baseline = true;
+
+    /** Resets disturbance fields on this Data Asset to the calm baseline preset. */
+    UFUNCTION(CallInEditor, Category = "Training|Baseline")
+    void ApplyBaselineCalmPreset()
+    {
+        WindStrength = 0.f;
+        ThrusterFailureChancePerSecond = 0.f;
+        StartWithDetachedThrusterChance = 0.f;
+        bAllowStartDetachInPhase1 = false;
+        ImpactPunchChancePerSecond = 0.f;
+        BaselinePhase1MaxSpawnTiltDeg = 5.f;
+        bEnforceCalmPhase1Baseline = true;
+    }
+
+    float GetEffectiveEnvelopeRadiusCm() const
+    {
+        return FMath::Max(PhysicsProfile.CollisionEnvelopeRadiusCm > 0.f ? PhysicsProfile.CollisionEnvelopeRadiusCm : DroneRadius, 20.f);
+    }
 
     // ---------------------------------------------------------------
     // Phase 5: NavMesh Corridor Training

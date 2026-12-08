@@ -3,138 +3,186 @@
 #include "CoreMinimal.h"
 #include "GameFramework/PawnMovementComponent.h"
 #include "ThrusterComponent.h"
+#include "DroneControlContract.h"
 #include "DroneMovementComponent.generated.h"
 
 USTRUCT(BlueprintType)
 struct FDroneThrusterState
 {
-    GENERATED_BODY()
+	GENERATED_BODY()
 
-    UPROPERTY(Transient)
-    UThrusterComponent* Component = nullptr;
+	UPROPERTY(Transient)
+	EDroneThrusterSlot SlotId = EDroneThrusterSlot::Auto;
 
-    UPROPERTY(Transient)
-    float DesiredThrottle = 0.f;
+	UPROPERTY(Transient)
+	UThrusterComponent* Component = nullptr;
 
-    UPROPERTY(Transient)
-    float DesiredGimbalTarget = 0.f;
+	UPROPERTY(Transient)
+	float DesiredThrottle = 0.f;
 
-    UPROPERTY(Transient)
-    float CurrentThrottle = 0.f;
+	UPROPERTY(Transient)
+	float DesiredGimbalTarget = 0.f;
 
-    UPROPERTY(Transient)
-    float CurrentGimbalTarget = 0.f;
+	UPROPERTY(Transient)
+	float DesiredPitchGimbalTarget = 0.f;
 
-    UPROPERTY(Transient)
-    float YawSign = 0.f;
+	UPROPERTY(Transient)
+	float CurrentThrottle = 0.f;
+
+	UPROPERTY(Transient)
+	float CurrentGimbalTarget = 0.f;
+
+	UPROPERTY(Transient)
+	float CurrentPitchGimbalTarget = 0.f;
+
+	UPROPERTY(Transient)
+	float YawSign = 1.f;
+
+	UPROPERTY(Transient)
+	float PitchSign = 1.f;
+
+	UPROPERTY(Transient)
+	FVector LastAppliedForceWorld = FVector::ZeroVector;
+
+	UPROPERTY(Transient)
+	FVector LastAppliedForceWorldLocation = FVector::ZeroVector;
 };
 
 UCLASS(ClassGroup=(Custom), meta=(BlueprintSpawnableComponent))
 class MYPROJECT_API UDroneMovementComponent : public UPawnMovementComponent
 {
-    GENERATED_BODY()
+	GENERATED_BODY()
 
 public:
-    UDroneMovementComponent();
+	UDroneMovementComponent();
 
-    virtual void BeginPlay() override;
-    virtual void TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction *ThisTickFunction) override;
+	virtual void BeginPlay() override;
+	virtual void TickComponent(float DeltaTime, enum ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction) override;
 
-    /** Register a thruster under this movement component */
-    void RegisterThruster(UThrusterComponent* Thruster);
+	/** Register a thruster into its stable physical slot (FL=0, FR=1, BL=2, BR=3). */
+	void RegisterThruster(UThrusterComponent* Thruster);
 
-    /** Set desired throttle values. Should be called by Pilot or player controller. */
-    void SetDesiredThrottles(const TArray<float>& Throttles);
+	/** Rebuilds and validates the fixed 4-slot table. Returns true iff all 4 slots are uniquely populated. */
+	bool ValidateAndBuildSlotTable();
 
-    /** Set per-thruster desired gimbal targets [-1,1]. */
-    void SetDesiredGimbalTargets(const TArray<float>& GimbalTargets);
+	UFUNCTION(BlueprintPure, Category = "Drone|Movement")
+	bool HasValidFourSlotLayout() const { return bHasValidFourSlotLayout; }
 
-    /** Clear explicit gimbal target override to fall back to yaw-based gimbal. */
-    void ClearDesiredGimbalTargets();
+	/** Set desired throttle values [0,1] in fixed slot order (FL, FR, BL, BR). */
+	void SetDesiredThrottles(const TArray<float>& Throttles);
 
-    /** Set yaw input [-1,1] separate from thrusters. */
-    void SetYawInput(float Yaw);
-    
-    /** Applies yaw torque to the drone's root body. Virtual to allow override with gimbal-based yaw. */
-    UFUNCTION(BlueprintCallable, Category = "Drone|Movement")
-    virtual void ApplyYawControl(float YawValue);
+	/** Set per-thruster desired yaw/lateral gimbal targets [-1,1] in fixed slot order (FL, FR, BL, BR). */
+	void SetDesiredGimbalTargets(const TArray<float>& GimbalTargets);
 
-    /** Resets all transient movement state (throttle, gimbal, yaw) to zero. */
-    void ResetMovementState();
+	/** Set per-thruster desired pitch gimbal targets [-1,1] in fixed slot order (FL, FR, BL, BR). */
+	void SetDesiredPitchGimbalTargets(const TArray<float>& PitchGimbalTargets);
 
-    /** Returns number of registered thrusters. */
-    int32 GetThrusterCount() const { return ThrusterStates.Num(); }
+	/** Clear explicit gimbal target override to fall back to yaw-based gimbal. */
+	void ClearDesiredGimbalTargets();
 
-    /** Debug-only signature of current thruster slot ordering. */
-    FString GetThrusterOrderSignature() const;
+	/** Set yaw input [-1,1] separate from thrusters. */
+	void SetYawInput(float Yaw);
 
-    /** Returns current interpolated actuator state in thruster-slot order. */
-    void GetCurrentActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const;
+	/** Set pitch gimbal input [-1,1] separate from thrusters. */
+	void SetPitchInput(float Pitch);
 
-    /** Returns desired actuator state in thruster-slot order. */
-    void GetDesiredActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const;
+	/** Prevents AI/Learning Agents action callbacks from overwriting manual test commands. */
+	UFUNCTION(BlueprintCallable, Category = "Drone|Movement")
+	void SetManualTestOverride(bool bEnable) { bManualTestOverride = bEnable; }
 
-    /** Mean absolute desired/current actuator magnitudes for lightweight telemetry. */
-    float GetAverageAbsDesiredThrottle() const;
-    float GetAverageAbsCurrentThrottle() const;
-    float GetAverageAbsDesiredGimbal() const;
-    float GetAverageAbsCurrentGimbal() const;
+	UFUNCTION(BlueprintPure, Category = "Drone|Movement")
+	bool IsManualTestOverrideActive() const { return bManualTestOverride; }
 
-    /** Ensure array sizes are synchronized with thruster count. */
-    void ResyncDesiredArrays();
+	UFUNCTION(BlueprintCallable, Category = "Drone|Movement")
+	virtual void ApplyYawControl(float YawValue);
 
-    /** Enable or disable thruster force debug lines */
-    void SetDrawDebugForces(bool bDraw) { bDrawDebugForces = bDraw; }
+	/** Resets all transient movement state (throttle to calibrated hover trim, gimbal/yaw to 0) and resets thrusters. */
+	void ResetMovementState();
+
+	/** Fixed slot capacity (4). */
+	int32 GetThrusterCount() const { return ThrusterStates.Num(); }
+
+	/** Number of populated thruster slots. */
+	int32 GetPopulatedThrusterCount() const;
+
+	/** Authoritative slot lookups (FL=0, FR=1, BL=2, BR=3). */
+	UThrusterComponent* GetThrusterBySlot(EDroneThrusterSlot Slot) const;
+	UThrusterComponent* GetThrusterBySlotIndex(int32 SlotIndex) const;
+	bool IsSlotOperational(int32 SlotIndex) const;
+	float GetSlotEffectiveAuthority(int32 SlotIndex) const;
+	void GetThrusterOperationalStates(TArray<float>& OutAuthorities) const;
+	FVector GetSlotLastAppliedForceWorld(int32 SlotIndex) const;
+
+	/** Computes collective hover trim [0.05..0.95] from coupled system mass, gravity, and operational vertical thrust. */
+	float ComputeHoverTrimThrottle(bool* bOutHoverFeasible = nullptr) const;
+
+	/** Blueprint-accessible hover trim getter. */
+	UFUNCTION(BlueprintPure, Category = "Drone|Movement")
+	float GetHoverTrimThrottle(bool& bOutHoverFeasible) const { return ComputeHoverTrimThrottle(&bOutHoverFeasible); }
+
+	/** Signature containing explicit slot IDs and body-local mount coordinates. */
+	FString GetThrusterOrderSignature() const;
+
+	/** Returns current interpolated actuator state in fixed thruster-slot order (2-axis). */
+	void GetCurrentActuatorState(TArray<float>& OutThrottles, TArray<float>& OutYawGimbals, TArray<float>& OutPitchGimbals) const;
+	void GetCurrentActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const;
+
+	/** Returns desired actuator state in fixed thruster-slot order (2-axis). */
+	void GetDesiredActuatorState(TArray<float>& OutThrottles, TArray<float>& OutYawGimbals, TArray<float>& OutPitchGimbals) const;
+	void GetDesiredActuatorState(TArray<float>& OutThrottles, TArray<float>& OutGimbals) const;
+
+	float GetAverageAbsDesiredThrottle() const;
+	float GetAverageAbsCurrentThrottle() const;
+	float GetAverageAbsDesiredGimbal() const;
+	float GetAverageAbsCurrentGimbal() const;
+	float GetAverageAbsDesiredPitchGimbal() const;
+	float GetAverageAbsCurrentPitchGimbal() const;
+
+	void ResyncDesiredArrays();
+
+	void SetDrawDebugForces(bool bDraw) { bDrawDebugForces = bDraw; }
+
+	double GetLastForceApplicationTimestampSec() const { return LastForceApplicationTimestampSec; }
 
 protected:
-    /** Thruster state array, supports dynamic morphology. */
-    UPROPERTY(Transient)
-    TArray<FDroneThrusterState> ThrusterStates;
+	void InitFixedSlotArray();
+	UPrimitiveComponent* ResolvePhysicsBody() const;
+	void UpdateYawSigns();
 
-    /** Whether explicit per-thruster gimbal targets are active. */
-    bool bExplicitGimbalTargets = false;
+	UPROPERTY(Transient)
+	TArray<FDroneThrusterState> ThrusterStates;
 
-    /** Cached yaw command */
-    float DesiredYaw;
+	bool bHasValidFourSlotLayout = false;
+	bool bLoggedLayoutError = false;
+	bool bExplicitGimbalTargets = false;
+	bool bManualTestOverride = false;
+	float DesiredYaw = 0.f;
+	float DesiredPitch = 0.f;
+	double LastForceApplicationTimestampSec = -1.0;
 
-    /** If true, draws debug lines for each thruster's force vector. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Debug")
-    bool bDrawDebugForces = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Debug")
+	bool bDrawDebugForces = false;
 
-    /**
-     * Speed at which CurrentThrottle and CurrentGimbalTarget approach Desired values (used when bInstantThrusterActuatorResponse is false).
-     * Higher = snappier motors. RL training often benefits from fast response or instant mode so the policy is not fighting actuator lag.
-     */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
-    float ThrusterInterpSpeed = 40.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
+	float ThrusterInterpSpeed = 40.f;
 
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
-    float GimbalInterpSpeed = 50.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
+	float GimbalInterpSpeed = 50.f;
 
-    /**
-     * When true, each tick sets current throttle/gimbal equal to desired (no FInterpTo lag).
-     * Recommended for RL training so observations and physics match commanded actions; turn off for cinematic motor smoothing in gameplay.
-     */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
-    bool bInstantThrusterActuatorResponse = true;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
+	bool bInstantThrusterActuatorResponse = true;
 
-    /**
-     * When true, clamps world angular velocity each tick (training crutch).
-     * Prefer false for RL yaw curricula — a solver yaw cap fights proportional heading corrections.
-     */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety")
-    bool bEnableAngularRateClamp = false;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety")
+	bool bEnableAngularRateClamp = false;
 
-    /** Maximum yaw rate in deg/s when bEnableAngularRateClamp is true. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety", meta=(ClampMin="30.0"))
-    float MaxYawRateDegPerSec = 320.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety", meta=(ClampMin="30.0"))
+	float MaxYawRateDegPerSec = 320.f;
 
-    /** Maximum pitch/roll rates in deg/s when bEnableAngularRateClamp is true. */
-    UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety", meta=(ClampMin="30.0"))
-    float MaxPitchRollRateDegPerSec = 180.f;
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety", meta=(ClampMin="30.0"))
+	float MaxPitchRollRateDegPerSec = 180.f;
 
-    /** Apply forces for current throttles. Called during physics tick. */
-    void ApplyThrusterForces();
+	void ApplyThrusterForces();
 
-    UPrimitiveComponent* RootPrim;
+	UPROPERTY(Transient)
+	UPrimitiveComponent* RootPrim = nullptr;
 };

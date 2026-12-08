@@ -23,9 +23,9 @@ namespace DroneHeadingObjective
 		FVector VelXY = FVector::ZeroVector;
 		if (Drone)
 		{
-			if (UPrimitiveComponent* Root = Cast<UPrimitiveComponent>(Drone->GetRootComponent()))
+			if (UPrimitiveComponent* PhysBody = const_cast<UPrimitiveComponent*>(Drone->GetPhysicsBody()))
 			{
-				const FVector V = Root->GetPhysicsLinearVelocity();
+				const FVector V = PhysBody->GetPhysicsLinearVelocity();
 				VelXY = FVector(V.X, V.Y, 0.f);
 			}
 		}

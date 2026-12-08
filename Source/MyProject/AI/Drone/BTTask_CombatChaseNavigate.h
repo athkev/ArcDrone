@@ -24,15 +24,26 @@ public:
 protected:
 	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 	virtual void TickTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds) override;
+	virtual EBTNodeResult::Type AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 
 	UPROPERTY(EditAnywhere, Category = "Blackboard")
 	struct FBlackboardKeySelector TargetActorKey;
+
+	UPROPERTY(EditAnywhere, Category = "Blackboard")
+	struct FBlackboardKeySelector NavRouteStatusKey;
 
 	UPROPERTY(EditAnywhere, Category = "Combat|Range", meta = (ClampMin = "100"))
 	float ChaseMaxDistance2D = 2000.f;
 
 	UPROPERTY(EditAnywhere, Category = "Combat|Range", meta = (ClampMin = "100"))
 	float MinEngageDistance2D = 600.f;
+
+	/** Hysteresis band (cm) around ChaseMaxDistance2D and MinEngageDistance2D to prevent mode oscillation. */
+	UPROPERTY(EditAnywhere, Category = "Combat|Range", meta = (ClampMin = "0"))
+	float ModeHysteresisCm = 75.f;
+
+	UPROPERTY(EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.0"))
+	float BlockedGraceSeconds = 0.5f;
 
 	UPROPERTY(EditAnywhere, Category = "Combat|Chase")
 	float InterceptLeadTimeSec = 0.75f;
@@ -103,9 +114,11 @@ private:
 		const FVector& TargetLoc) const;
 
 	FDroneNavPathState PathState;
+	ECombatChaseNavigateMode LastMode = ECombatChaseNavigateMode::Orbit;
 	float PreviousDist2D = -1.f;
 	float OrbitAngleRad = 0.f;
 	float OrbitStopTimer = 0.f;
 	float OrbitMoveTimer = 0.f;
+	float BlockedElapsedSec = 0.f;
 	bool bOrbitStopped = false;
 };

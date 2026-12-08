@@ -1,11 +1,66 @@
 #include "DroneNavFollowUtils.h"
+#include "DronePawn.h"
+#include "ThrusterComponent.h"
+#include "DroneThrusterAssembly.h"
 #include "GameFramework/Pawn.h"
 #include "NavigationSystem.h"
 #include "NavigationPath.h"
 #include "Engine/World.h"
-#include "MyProject/AI/Drone/DronePawn.h"
 
-bool FDroneNavFollowUtils::RebuildPathIfStale(
+float FDroneNavFollowUtils::ResolvePawnEnvelopeRadiusCm(const APawn* ControlledPawn, float OverrideRadiusCm)
+{
+	if (OverrideRadiusCm > 0.f)
+	{
+		return OverrideRadiusCm;
+	}
+	if (const ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn))
+	{
+		return Drone->GetNavigationEnvelopeRadiusCm();
+	}
+	return 200.f;
+}
+
+void FDroneNavFollowUtils::BuildNavigationQueryParams(
+	const APawn* ControlledPawn,
+	FCollisionObjectQueryParams& OutObjectParams,
+	FCollisionQueryParams& OutQueryParams)
+{
+	OutObjectParams = FCollisionObjectQueryParams();
+	OutObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
+	OutObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
+	OutObjectParams.AddObjectTypesToQuery(ECC_PhysicsBody);
+	OutObjectParams.AddObjectTypesToQuery(ECC_Pawn);
+
+	OutQueryParams = FCollisionQueryParams(SCENE_QUERY_STAT(DroneNavSweep), false);
+	if (ControlledPawn)
+	{
+		OutQueryParams.AddIgnoredActor(ControlledPawn);
+
+		TArray<UThrusterComponent*> Thrusters;
+		ControlledPawn->GetComponents<UThrusterComponent>(Thrusters);
+		for (const UThrusterComponent* Thr : Thrusters)
+		{
+			if (Thr && Thr->ThrusterAssemblyActor && IsValid(Thr->ThrusterAssemblyActor))
+			{
+				OutQueryParams.AddIgnoredActor(Thr->ThrusterAssemblyActor);
+			}
+		}
+	}
+}
+
+FString FDroneNavFollowUtils::NavResultToString(EDroneNavPathResult Result)
+{
+	switch (Result)
+	{
+	case EDroneNavPathResult::DirectPathClear:       return TEXT("DirectPathClear");
+	case EDroneNavPathResult::NavMeshPathFound:      return TEXT("NavMeshPathFound");
+	case EDroneNavPathResult::BlockedNoSafePath:     return TEXT("BlockedNoSafePath");
+	case EDroneNavPathResult::NavigationUnavailable: return TEXT("NavigationUnavailable");
+	default:                                         return TEXT("InvalidInput");
+	}
+}
+
+EDroneNavPathResult FDroneNavFollowUtils::RebuildPathIfStale(
 	UWorld* World,
 	UNavigationSystemV1* NavSys,
 	APawn* ControlledPawn,
@@ -15,34 +70,48 @@ bool FDroneNavFollowUtils::RebuildPathIfStale(
 	FDroneNavPathState& PathState,
 	const FDroneNavPathBuildParams& Params)
 {
-	if (!World || !NavSys || !ControlledPawn)
+	if (!World || !ControlledPawn)
 	{
-		return false;
+		PathState.CachedPathPoints.Empty();
+		PathState.LastResult = EDroneNavPathResult::InvalidInput;
+		return PathState.LastResult;
 	}
 
 	if (!PathState.CachedPathPoints.IsEmpty()
-		&& CurrentTime - PathState.LastPathCalculationTime <= Params.PathRebuildInterval)
+		&& (CurrentTime - PathState.LastPathCalculationTime <= Params.PathRebuildInterval))
 	{
-		return true;
+		return PathState.LastResult;
 	}
 
 	PathState.LastPathCalculationTime = CurrentTime;
 
-	bool bFoundDirectPath = false;
-	FHitResult SweepHit;
-	const FCollisionShape SphereShape = FCollisionShape::MakeSphere(Params.SweepSphereRadius);
+	const float EnvelopeRadius = ResolvePawnEnvelopeRadiusCm(ControlledPawn, Params.SweepSphereRadius);
+	const FCollisionShape SphereShape = FCollisionShape::MakeSphere(EnvelopeRadius);
+	FCollisionObjectQueryParams ObjectParams;
 	FCollisionQueryParams QueryParams;
-	QueryParams.AddIgnoredActor(ControlledPawn);
+	BuildNavigationQueryParams(ControlledPawn, ObjectParams, QueryParams);
 
-	const bool bHit = World->SweepSingleByChannel(
-		SweepHit, PawnLoc, FinalTarget, FQuat::Identity, ECC_WorldStatic, SphereShape, QueryParams);
-	if (!bHit)
+	FHitResult SweepHit;
+	const bool bDirectBlocked = World->SweepSingleByObjectType(
+		SweepHit, PawnLoc, FinalTarget, FQuat::Identity, ObjectParams, SphereShape, QueryParams);
+
+	if (!bDirectBlocked)
 	{
 		PathState.CachedPathPoints.Empty();
 		PathState.CachedPathPoints.Add(PawnLoc);
 		PathState.CachedPathPoints.Add(FinalTarget);
 		PathState.CurrentWaypointIndex = 1;
-		return true;
+		PathState.LastResult = EDroneNavPathResult::DirectPathClear;
+		return PathState.LastResult;
+	}
+
+	if (!NavSys)
+	{
+		// Direct sweep was blocked and no NavMesh exists — never silently fall back to straight line!
+		PathState.CachedPathPoints.Empty();
+		PathState.CurrentWaypointIndex = 0;
+		PathState.LastResult = EDroneNavPathResult::NavigationUnavailable;
+		return PathState.LastResult;
 	}
 
 	FVector StartLoc = PawnLoc;
@@ -60,7 +129,10 @@ bool FDroneNavFollowUtils::RebuildPathIfStale(
 	}
 
 	UNavigationPath* Path = NavSys->FindPathToLocationSynchronously(World, StartLoc, EndLoc);
-	if (Path && Path->PathPoints.Num() > 1 && Path->IsValid())
+	const bool bPathUsable = Path && Path->PathPoints.Num() > 1 && Path->IsValid()
+		&& (Params.bAllowPartialNavPath || !Path->IsPartial());
+
+	if (bPathUsable)
 	{
 		PathState.CachedPathPoints = Path->PathPoints;
 
@@ -99,14 +171,15 @@ bool FDroneNavFollowUtils::RebuildPathIfStale(
 			Pt.Z += TargetHoverOffset;
 		}
 		PathState.CurrentWaypointIndex = 1;
-		return true;
+		PathState.LastResult = EDroneNavPathResult::NavMeshPathFound;
+		return PathState.LastResult;
 	}
 
+	// Direct sweep was blocked AND NavMesh routing failed. Do NOT synthesize a blocked straight-line route.
 	PathState.CachedPathPoints.Empty();
-	PathState.CachedPathPoints.Add(PawnLoc);
-	PathState.CachedPathPoints.Add(FinalTarget);
-	PathState.CurrentWaypointIndex = 1;
-	return true;
+	PathState.CurrentWaypointIndex = 0;
+	PathState.LastResult = EDroneNavPathResult::BlockedNoSafePath;
+	return PathState.LastResult;
 }
 
 FVector FDroneNavFollowUtils::AdvanceWaypointAlongPath(
@@ -117,12 +190,12 @@ FVector FDroneNavFollowUtils::AdvanceWaypointAlongPath(
 {
 	if (PathState.CachedPathPoints.IsEmpty())
 	{
-		return FinalTarget;
+		return PawnLoc;
 	}
 
 	if (PathState.CurrentWaypointIndex >= PathState.CachedPathPoints.Num())
 	{
-		return FinalTarget;
+		return PathState.CachedPathPoints.Last();
 	}
 
 	FVector NextPoint = PathState.CachedPathPoints[PathState.CurrentWaypointIndex];
@@ -165,7 +238,7 @@ FVector FDroneNavFollowUtils::ComputePurePursuitCommand(
 
 	if (PathPoints.Num() < 2)
 	{
-		return PathPoints.Num() > 0 ? PathPoints.Last() : PawnLoc;
+		return PawnLoc;
 	}
 
 	const float LookAheadDist = ResolveLookAheadDistanceCm(ActiveSpeedLimitCmSec, Params);
@@ -227,13 +300,15 @@ FVector FDroneNavFollowUtils::ComputePurePursuitCommand(
 
 	if (World && ControlledPawn)
 	{
-		FHitResult AvoidanceHit;
-		const FCollisionShape SphereShape = FCollisionShape::MakeSphere(Params.SweepSphereRadius);
+		const float EnvelopeRadius = ResolvePawnEnvelopeRadiusCm(ControlledPawn, Params.SweepSphereRadius);
+		const FCollisionShape SphereShape = FCollisionShape::MakeSphere(EnvelopeRadius);
+		FCollisionObjectQueryParams ObjectParams;
 		FCollisionQueryParams QueryParams;
-		QueryParams.AddIgnoredActor(ControlledPawn);
+		BuildNavigationQueryParams(ControlledPawn, ObjectParams, QueryParams);
 
-		const bool bHit = World->SweepSingleByChannel(
-			AvoidanceHit, PawnLoc, CommandTarget, FQuat::Identity, ECC_WorldStatic, SphereShape, QueryParams);
+		FHitResult AvoidanceHit;
+		const bool bHit = World->SweepSingleByObjectType(
+			AvoidanceHit, PawnLoc, CommandTarget, FQuat::Identity, ObjectParams, SphereShape, QueryParams);
 
 		if (bHit && AvoidanceHit.ImpactNormal.Z < 0.7f)
 		{
@@ -241,16 +316,20 @@ FVector FDroneNavFollowUtils::ComputePurePursuitCommand(
 			PushDir.Z = 0.f;
 			PushDir.Normalize();
 
-			const FVector WideTarget = AvoidanceHit.Location + PushDir * 400.f;
-			const bool bWideHit = World->SweepSingleByChannel(
-				AvoidanceHit, PawnLoc, WideTarget, FQuat::Identity, ECC_WorldStatic, SphereShape, QueryParams);
+			const FVector WideTarget = AvoidanceHit.Location + PushDir * (EnvelopeRadius * 2.0f);
+			const bool bWideHit = World->SweepSingleByObjectType(
+				AvoidanceHit, PawnLoc, WideTarget, FQuat::Identity, ObjectParams, SphereShape, QueryParams);
 			if (!bWideHit || AvoidanceHit.ImpactNormal.Z >= 0.7f)
 			{
 				CommandTarget = WideTarget;
 			}
 			else
 			{
-				CommandTarget = ClosestPoint;
+				// Check ClosestPoint too before using it; if also blocked, hold PawnLoc safely.
+				FHitResult ClosestHit;
+				const bool bClosestBlocked = World->SweepSingleByObjectType(
+					ClosestHit, PawnLoc, ClosestPoint, FQuat::Identity, ObjectParams, SphereShape, QueryParams);
+				CommandTarget = (!bClosestBlocked || ClosestHit.ImpactNormal.Z >= 0.7f) ? ClosestPoint : PawnLoc;
 			}
 		}
 	}

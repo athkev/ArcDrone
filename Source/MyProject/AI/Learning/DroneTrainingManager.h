@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "LearningAgentsTrainingEnvironment.h"
 #include "DronePolicyEpisodeState.h"
+#include "MyProject/AI/Drone/DroneControlContract.h"
 #include "DroneTrainingManager.generated.h"
 
 class UDroneConfig;
@@ -89,7 +90,27 @@ struct FDroneTrainingState
 
 	TArray<float> PreviousAction;
 	TArray<float> CurrentAction;
+	TArray<float> RawPolicyAction;
+	TArray<float> AppliedActuatorAction;
+	TArray<float> LatestObservation;
+	int32 LastNonFiniteObsCount = 0;
+	int32 LastClampedObsCount = 0;
+	int32 LastNonFiniteActCount = 0;
+	int32 LastClampedActCount = 0;
 	FVector PreviousVelocity = FVector::ZeroVector;
+	FString LastCompletedEpisodeReason = TEXT("None");
+	float LastCompletedEpisodeReward = 0.f;
+	float LastCompletedEpisodeDurationSec = 0.f;
+
+	// --- Explicit Disturbance & Recovery Metrics ---
+	FName ActiveDisturbanceType = NAME_None; // Impulse, HealthDegradation, ThrusterDetach, Collision
+	float DisturbanceTimestampSec = -1.f;
+	int32 DisturbanceSlotIndex = INDEX_NONE;
+	float TimeInStableRecoveryEnvelopeSec = 0.f;
+	float RecoveryDurationSec = -1.f;
+	bool bDisturbanceActive = false;
+	bool bRecoveredFromDisturbance = false;
+	bool bHoverFeasibleAfterFailure = true;
 	float LastProgressPerSec = 0.f;
 	float LastYawRateDegPerSec = 0.f;
 	float LastTargetTerm = 0.f;
@@ -150,7 +171,14 @@ struct FDroneTrainingState
 	/** True once NavInterpolatedTarget has been initialised for this episode. */
 	bool bNavHasInterpolatedTarget = false;
 
-	FDroneTrainingState() { PreviousAction.Init(0.5f, 8); CurrentAction.Init(0.5f, 8); }
+	FDroneTrainingState()
+	{
+		PreviousAction = FDroneControlContract::GetNeutralPreviousActionArray(0.5f, true);
+		CurrentAction = PreviousAction;
+		RawPolicyAction = PreviousAction;
+		AppliedActuatorAction = FDroneControlContract::GetNeutralAppliedActionArray(0.5f);
+		LatestObservation.Init(0.f, DroneSchemaConstants::ObservationDim);
+	}
 };
 
 /** Shared global reference for the Environment callbacks since we have exactly 1 training manager active. */
@@ -170,9 +198,34 @@ public:
 	virtual FVector GetPreviousVelocityForObs(int32 AgentId) const override { return GetPreviousVelocity(AgentId); }
 	virtual float GetObservationDeltaTimeForObs() const override { return RLStepInterval; }
 	virtual void StoreAgentActionForObs(int32 AgentId, const TArray<float>& Action) override { StoreAgentAction(AgentId, Action); }
+	virtual void StoreAgentActionTelemetry(
+		int32 AgentId,
+		const TArray<float>& RawActions,
+		const TArray<float>& LogicalCommands,
+		const TArray<float>& AppliedActuators,
+		int32 NonFiniteCount,
+		int32 ClampedCount) override;
+	virtual void StoreAgentObservationTelemetry(
+		int32 AgentId,
+		const TArray<float>& Observation,
+		int32 NonFiniteCount,
+		int32 ClampedCount) override;
 	virtual bool GetTrainingNavigationForObs(int32 AgentId, FVector& OutTargetWorld, FVector& OutLookAtWorld,
 		bool& bOutExplicitLookAt, float& OutEpisodeSpeedLimitCmSec) const override;
 	virtual float GetMaxAllowedSpeedForObs() const override;
+	virtual bool UseHoverTrimResidualActionsForControl() const override;
+	virtual float GetResidualThrottleHalfRangeForControl() const override;
+
+	/** Telemetry & Portfolio Read Accessors */
+	const TArray<FDroneTrainingState>& GetActiveDroneStates() const { return ActiveDrones; }
+	const FDroneTrainingState* FindTrainingStateForDrone(const ADronePawn* Drone) const;
+	const UDroneConfig* GetDroneConfig() const { return DroneConfig; }
+	EDroneTrainingPhase GetCurrentTrainingPhase() const { return CurrentTrainingPhase; }
+	int32 GetTotalCompletedEpisodes() const { return TotalCompletedEpisodes; }
+	float GetRollingMeanEpisodeReward() const;
+	float GetRollingSuccessRate() const;
+	FString GetActiveCheckpointDirectory() const { return ActiveCheckpointDirectory; }
+	FString GetCheckpointStatusMessage() const { return CheckpointStatusMessage; }
 
 	virtual void BeginPlay() override;
 	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
@@ -248,9 +301,20 @@ protected:
 	UPROPERTY(EditAnywhere, Category = "Training|Obstacles", meta = (ClampMin = "0"))
 	int32 EpisodesPerObstacleRespawn = 100;
 
-	/** Controls the current difficulty and logic for generating the Look-At target */
+	/** Controls the current difficulty and logic for generating the Look-At target. Defaults to Phase 1 calm baseline. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training Curriculum")
-	EDroneTrainingPhase CurrentTrainingPhase = EDroneTrainingPhase::Phase3_FullDecoupling;
+	EDroneTrainingPhase CurrentTrainingPhase = EDroneTrainingPhase::Phase1_PositionOnly;
+
+	/**
+	 * Step A deterministic physics & actuator calibration mode (disables PPO and cycles individual motors,
+	 * collective hover trim, +/- gimbal symmetry, and visual gimbal isolation checks).
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Baseline")
+	bool bRunDeterministicActuatorCalibration = false;
+
+	/** Refuse incompatible checkpoints by default; enable only when intentionally forcing an override. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Checkpoints")
+	bool bAllowIncompatibleCheckpointLoad = false;
 
 public:
 	/** Internal handler to cleanly manage an agent's Reset */
@@ -363,4 +427,18 @@ private:
 	static FVector CalculatePurePursuitTarget(const TArray<FVector>& Points, const FVector& PawnLocation, float LookAheadDistance, float CornerLookAheadScalar = 1.0f, float* OutCrossTrackErrorSq = nullptr);
 
 	void UpdatePhase4LookAt(FDroneTrainingState& State, float DeltaTime);
+	void LogEffectiveStartupConfiguration(const ADronePawn* SampleDrone) const;
+	void StepDeterministicActuatorCalibration(float DeltaTime);
+	void UpdateDisturbanceRecoveryMetrics(FDroneTrainingState& State, float DeltaTime);
+	FString ResolveCheckpointDirectory() const;
+	FString GetPhaseDisplayName(EDroneTrainingPhase Phase) const;
+
+	FString ActiveCheckpointDirectory;
+	FString CheckpointStatusMessage = TEXT("Not initialized");
+	float CalibrationElapsedSec = 0.f;
+	int32 LastCalibrationStage = -1;
+
+	static constexpr int32 RollingWindowCapacity = 100;
+	TArray<float> RollingEpisodeRewards;
+	TArray<uint8> RollingEpisodeSuccesses;
 };

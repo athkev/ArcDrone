@@ -7,6 +7,8 @@
 #include "LearningAgentsPolicy.h"
 #include "LearningAgentsNeuralNetwork.h"
 #include "LearningNeuralNetwork.h"
+#include "../Drone/DroneMovementComponent.h"
+#include "../Drone/DroneThrusterAssembly.h"
 #include "../Drone/ThrusterComponent.h"
 #include "../Drone/DroneSensorComponent.h"
 #include "../Drone/DroneConfig.h"
@@ -147,29 +149,11 @@ namespace
 
     static FString BuildSortedThrusterSignature(const ADronePawn* Drone)
     {
-        if (!Drone)
+        if (!Drone || !Drone->MovementComp)
         {
             return TEXT("none");
         }
-
-        TArray<UThrusterComponent*> Thrusters;
-        Drone->GetComponents<UThrusterComponent>(Thrusters);
-        Algo::Sort(Thrusters, [](const UThrusterComponent* A, const UThrusterComponent* B)
-        {
-            if (!A || !B) return A != nullptr;
-            return A->GetName() < B->GetName();
-        });
-
-        FString Signature;
-        for (int32 i = 0; i < Thrusters.Num(); ++i)
-        {
-            if (i > 0)
-            {
-                Signature += TEXT("|");
-            }
-            Signature += Thrusters[i] ? Thrusters[i]->GetName() : TEXT("null");
-        }
-        return Signature;
+        return Drone->MovementComp->GetThrusterOrderSignature();
     }
 }
 
@@ -235,85 +219,50 @@ void ADroneTrainingManager::BeginPlay()
     UE_LOG(LogTemp, Warning, TEXT("  CriticNet : %s"), CriticNeuralNetAsset ? TEXT("Loaded from asset") : TEXT("No asset — will randomize"));
     UE_LOG(LogTemp, Warning, TEXT("=================================================="));
 
+    if (Interactor)
+    {
+        Interactor->ResetDiagnostics();
+    }
+
+    ActiveCheckpointDirectory = ResolveCheckpointDirectory();
+    const FDroneCheckpointMetadata ExpectedMeta = DroneLearningPolicyInit::BuildExpectedMetadata(
+        DroneConfig, nullptr, GetPhaseDisplayName(CurrentTrainingPhase));
+
     if (AgentsManager)
     {
-        // 1. Setup Manager first with max capacity bounds to prevent tensor bloat
         AgentsManager->SetMaxAgentNum(NumAgentsX * NumAgentsY);
         ULearningAgentsManager* ManagerRef = AgentsManager;
 
-        // 2. Setup Interactor to listen to the Manager
         ULearningAgentsInteractor* InteractorRef = Interactor;
         if (Interactor)
         {
             Interactor->SetupInteractor(ManagerRef);
         }
 
-        // 3. Setup Policy to listen to the Manager
-        //
-        // CRITICAL LOADING ORDER:
-        // SetupPolicy constructs FNeuralNetworkPolicy/FNeuralNetworkFunction with a
-        // TSharedPtr<FNeuralNetwork> captured at construction time. If we load weights
-        // AFTER setup (LoadNetworkFromSnapshot creates a NEW TSharedPtr), the Policy
-        // object still holds the OLD pointer and evaluates stale random weights.
-        //
-        // CORRECT ORDER:
-        //   1. Load snapshot INTO NeuralNetAsset (updates its internal TSharedPtr).
-        //   2. Call SetupPolicy(NeuralNetAsset, bReinit=false) — it reads GetNetwork()
-        //      at that moment, capturing the snapshot-loaded pointer into PolicyObject.
-        //
-        // Hash check: SetupPolicy validates GetCompatibilityHash() == current schema hash.
-        // The snapshot preserves the hash written by Init() during first training setup,
-        // which matches the current schema (same Interactor/action/obs dimensions).
-        // If the hash DOES silently mismatch (schema drift), we fall back to bReinit=true.
         if (Policy && Interactor)
         {
-            FString PolicySnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("PolicyNet.onnx");
-            bool bSnapshotLoaded = false;
+            FString PreloadStatus;
+            const bool bSnapshotLoaded = DroneLearningPolicyInit::TryPreloadCompatiblePolicyAsset(
+                NeuralNetAsset,
+                ActiveCheckpointDirectory,
+                ExpectedMeta,
+                bAllowIncompatibleCheckpointLoad,
+                PreloadStatus);
 
-            // Step 3a: Load snapshot into NeuralNetAsset BEFORE SetupPolicy
-            // CRASH FIX: LoadNetworkFromSnapshot writes into NeuralNetworkData internally;
-            // if NeuralNetworkData is null (freshly created / never initialized asset), the
-            // framework dereferences a null ptr at offset 0x30 → ACCESS_VIOLATION.
-            // Only call LoadNetworkFromSnapshot when the data object already exists.
-            if (NeuralNetAsset && NeuralNetAsset->NeuralNetworkData && FPaths::FileExists(PolicySnapshotPath))
-            {
-                FFilePath FP; FP.FilePath = PolicySnapshotPath;
-                NeuralNetAsset->LoadNetworkFromSnapshot(FP);
-                bSnapshotLoaded = true;
-                UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Policy snapshot loaded into asset: %s"), *PolicySnapshotPath);
-            }
-            else if (NeuralNetAsset && !NeuralNetAsset->NeuralNetworkData && FPaths::FileExists(PolicySnapshotPath))
-            {
-                // Asset exists but has never been initialized — skip snapshot load and let
-                // SetupPolicy reinitialize the network from scratch, then the snapshot will
-                // be loaded on the next BeginPlay once the asset data is populated.
-                UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: NeuralNetAsset has null NeuralNetworkData — "
-                    "skipping snapshot load. SetupPolicy will initialize the network. Run GracefullyStopTraining once to prime the asset."));
-            }
-
-            // Step 3b: Pass the (now snapshot-loaded) asset to SetupPolicy.
-            // bReinit=false so SetupPolicy uses asset weights and captures correct network ptr.
-            bool bShouldReinit = !bSnapshotLoaded &&
-                                 (NeuralNetAsset == nullptr ||
-                                  NeuralNetAsset->NeuralNetworkData == nullptr ||
-                                  NeuralNetAsset->NeuralNetworkData->IsEmpty());
+            const bool bShouldReinit = !bSnapshotLoaded &&
+                (NeuralNetAsset == nullptr ||
+                 NeuralNetAsset->NeuralNetworkData == nullptr ||
+                 NeuralNetAsset->NeuralNetworkData->IsEmpty());
 
             Policy->SetupPolicy(ManagerRef, InteractorRef, nullptr, NeuralNetAsset, nullptr, true, bShouldReinit, true);
 
-            if (!bSnapshotLoaded && !bShouldReinit)
-            {
-                UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Policy loaded from UAsset (no snapshot found)."));
-            }
-            else if (bShouldReinit)
-            {
-                UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: No trained weights found - starting fresh."));
-            }
+            DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(
+                Policy,
+                ActiveCheckpointDirectory,
+                ExpectedMeta,
+                bAllowIncompatibleCheckpointLoad);
 
-            // Always hydrate live policy/encoder/decoder from disk when snapshots exist (fixes
-            // priming gap: null NeuralNetworkData on UAsset skipped pre-SetupPolicy load, but live nets exist post-setup).
-            DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(Policy);
-
-            // Keep TransientPolicyNet pointing at the live internal network for backward compat
+            CheckpointStatusMessage = PreloadStatus;
             if (ULearningAgentsNeuralNetwork* LivePolicyNet = Policy->GetPolicyNetworkAsset())
             {
                 TransientPolicyNet = LivePolicyNet;
@@ -324,8 +273,7 @@ void ADroneTrainingManager::BeginPlay()
         ULearningAgentsTrainingEnvironment* EnvRef = TrainingEnvironment;
         ULearningAgentsCritic* CriticRef = Critic;
 
-        // 4. Setup Training Elements to listen to the Manager
-        if (bIsTraining)
+        if (bIsTraining && !bRunDeterministicActuatorCalibration)
         {
             if (TrainingEnvironment)
             {
@@ -333,26 +281,26 @@ void ADroneTrainingManager::BeginPlay()
             }
             if (Critic && Policy && Interactor)
             {
-                // Same pre-load pattern as Policy: load snapshot into asset BEFORE SetupCritic
-                FString CriticSnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("CriticNet.onnx");
-                bool bCriticSnapshotLoaded = false;
-                // CRASH FIX: same null NeuralNetworkData guard as Policy.
-                if (CriticNeuralNetAsset && CriticNeuralNetAsset->NeuralNetworkData && FPaths::FileExists(CriticSnapshotPath))
-                {
-                    FFilePath FP; FP.FilePath = CriticSnapshotPath;
-                    CriticNeuralNetAsset->LoadNetworkFromSnapshot(FP);
-                    bCriticSnapshotLoaded = true;
-                    UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Critic snapshot loaded into asset: %s"), *CriticSnapshotPath);
-                }
+                FString CriticStatus;
+                const bool bCriticSnapshotLoaded = DroneLearningPolicyInit::TryPreloadCompatibleCriticAsset(
+                    CriticNeuralNetAsset,
+                    ActiveCheckpointDirectory,
+                    ExpectedMeta,
+                    bAllowIncompatibleCheckpointLoad,
+                    CriticStatus);
 
-                bool bShouldReinitCritic = !bCriticSnapshotLoaded &&
+                const bool bShouldReinitCritic = !bCriticSnapshotLoaded &&
                     (CriticNeuralNetAsset == nullptr ||
                      CriticNeuralNetAsset->NeuralNetworkData == nullptr ||
                      CriticNeuralNetAsset->NeuralNetworkData->IsEmpty());
 
                 Critic->SetupCritic(ManagerRef, InteractorRef, PolicyRef, CriticNeuralNetAsset, bShouldReinitCritic, FLearningAgentsCriticSettings(), 1234);
 
-                DroneLearningPolicyInit::ApplyDiskSnapshotToLiveCritic(Critic);
+                DroneLearningPolicyInit::ApplyDiskSnapshotToLiveCritic(
+                    Critic,
+                    ActiveCheckpointDirectory,
+                    ExpectedMeta,
+                    bAllowIncompatibleCheckpointLoad);
 
                 if (ULearningAgentsNeuralNetwork* LiveCriticNet = Critic->GetCriticNetworkAsset())
                 {
@@ -360,12 +308,10 @@ void ADroneTrainingManager::BeginPlay()
                 }
             }
 
-
             if (PPOTrainer && TrainingEnvironment && Critic && Policy && Interactor)
             {
-                // Put the logs in TensorBoard/runs/ so we can use --logdir=Intermediate\LearningAgents\TensorBoard\runs
                 FString UniqueRunName = FString::Printf(TEXT("TensorBoard/runs/%s"), *FDateTime::Now().ToString(TEXT("%Y%m%d_%H%M%S")));
-                
+
                 FLearningAgentsTrainerProcessSettings ProcessSettings;
                 ProcessSettings.TaskName = UniqueRunName;
 
@@ -378,41 +324,43 @@ void ADroneTrainingManager::BeginPlay()
             }
         }
 
-        // 5. Spawn Agents AFTER the system is initialized so that Interactor/Policy/Trainer
-        // receive the OnAgentsAdded broadcast natively and add them to their ValidAgentSets!
         if (DroneClass)
         {
-            float StartX = -(NumAgentsX * AgentSpacing) / 2.f;
-            float StartY = -(NumAgentsY * AgentSpacing) / 2.f;
-            
+            const float StartX = -(NumAgentsX * AgentSpacing) / 2.f;
+            const float StartY = -(NumAgentsY * AgentSpacing) / 2.f;
+
             for (int32 x = 0; x < NumAgentsX; ++x)
             {
                 for (int32 y = 0; y < NumAgentsY; ++y)
                 {
                     FVector CellLocation(StartX + (x * AgentSpacing), StartY + (y * AgentSpacing), SpawnHeight);
 
-                    // Phase 6: validate spawn position against geometry and find real floor height.
-                    // Phases 1-5 keep the original flat-grid spawn so their training is unaffected.
                     if (CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor)
                     {
                         CellLocation = FindValidSpawnLocation(CellLocation);
                     }
 
-                    // Apply random rotation
-                    auto GetBiModalRandomTilt = []() -> float {
-                        float Magnitude = FMath::RandRange(15.0, 45.0);
-                        return FMath::RandBool() ? Magnitude : -Magnitude;
-                    };
-                    
-                    float RandomPitch = GetBiModalRandomTilt();
-                    float RandomRoll  = GetBiModalRandomTilt();
-                    float RandomYaw   = FMath::RandRange(0.f, 360.f);
-                    FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
+                    const bool bCalmBaselineSpawn = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+                        && (!DroneConfig || DroneConfig->bEnforceCalmPhase1Baseline);
+                    const float MaxCalmTilt = DroneConfig ? DroneConfig->BaselinePhase1MaxSpawnTiltDeg : 5.f;
+                    const float RandomPitch = bCalmBaselineSpawn ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : (FMath::RandBool() ? 1.f : -1.f) * FMath::RandRange(15.f, 45.f);
+                    const float RandomRoll  = bCalmBaselineSpawn ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : (FMath::RandBool() ? 1.f : -1.f) * FMath::RandRange(15.f, 45.f);
+                    const float RandomYaw   = FMath::RandRange(0.f, 360.f);
+                    const FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
 
                     ADronePawn* NewDrone = GetWorld()->SpawnActor<ADronePawn>(DroneClass, CellLocation, SpawnRotation);
                     if (NewDrone)
                     {
-                        int32 NewAgentId = AgentsManager->AddAgent(NewDrone);
+                        if (DroneConfig)
+                        {
+                            NewDrone->ApplyPhysicsProfileCalibration(DroneConfig->PhysicsProfile);
+                        }
+                        if (NewDrone->MovementComp)
+                        {
+                            NewDrone->MovementComp->ValidateAndBuildSlotTable();
+                        }
+
+                        const int32 NewAgentId = AgentsManager->AddAgent(NewDrone);
 
                         FDroneTrainingState NewState;
                         NewState.Drone = NewDrone;
@@ -426,6 +374,9 @@ void ADroneTrainingManager::BeginPlay()
             }
         }
     }
+
+    const ADronePawn* SampleDrone = (ActiveDrones.Num() > 0) ? ActiveDrones[0].Drone : nullptr;
+    LogEffectiveStartupConfiguration(SampleDrone);
 }
 
 void ADroneTrainingManager::EndPlay(const EEndPlayReason::Type EndPlayReason)
@@ -458,14 +409,26 @@ void ADroneTrainingManager::Tick(float DeltaTime)
     Super::Tick(DeltaTime);
     if (ActiveDrones.IsEmpty()) return;
 
-    if (DroneConfig && DroneConfig->WindStrength > 0.f)
+    if (bRunDeterministicActuatorCalibration)
+    {
+        StepDeterministicActuatorCalibration(DeltaTime);
+        return;
+    }
+
+    const bool bPhase1CalmGuard = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+        && DroneConfig && DroneConfig->bEnforceCalmPhase1Baseline;
+    const float EffectiveWindStrength = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->WindStrength : 0.f);
+    const float EffectiveFailureChance = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->ThrusterFailureChancePerSecond : 0.f);
+    const float EffectiveImpactChance = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->ImpactPunchChancePerSecond : 0.f);
+
+    if (DroneConfig && EffectiveWindStrength > 0.f)
     {
         WindTimer += DeltaTime;
         if (WindTimer >= DroneConfig->WindGustInterval)
         {
             WindTimer = 0.f;
             CurrentWindDirection = FMath::VRand();
-            CurrentWindDirection.Z = FMath::RandRange(-0.2f, 0.2f); // mostly horizontal
+            CurrentWindDirection.Z = FMath::RandRange(-0.2f, 0.2f);
             CurrentWindDirection = CurrentWindDirection.GetSafeNormal();
         }
     }
@@ -674,115 +637,124 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                 {
                     SensorComp->Range = DroneConfig->SensorRange;
                 }
-                if (DroneConfig && DroneConfig->DroneRadius >= 0.f)
+                if (DroneConfig)
                 {
-                    SensorComp->DroneRadius = DroneConfig->DroneRadius;
+                    SensorComp->DroneRadius = DroneConfig->GetEffectiveEnvelopeRadiusCm();
+                    SensorComp->EnvelopeExtentsCm = DroneConfig->PhysicsProfile.CollisionEnvelopeExtentsCm;
+                    SensorComp->bUseDirectionalEnvelope = DroneConfig->PhysicsProfile.bUseDirectionalSensorEnvelope;
                 }
             }
         }
 
-        // --- THRUSTER FAILURE LOGIC ---
-        // Introduce random thruster failures so the agent learns to stabilize asymmetric mass
-        if (DroneConfig && DroneConfig->ThrusterFailureChancePerSecond > 0.0f && !State.bRecentlyReset && !State.bTerminatedThisTick)
+        // --- THRUSTER FAILURE LOGIC (slot-ordered) ---
+        if (DroneConfig && EffectiveFailureChance > 0.0f && !State.bRecentlyReset && !State.bTerminatedThisTick)
         {
-            if (FMath::FRand() < (DroneConfig->ThrusterFailureChancePerSecond * DeltaTime))
+            if (FMath::FRand() < (EffectiveFailureChance * DeltaTime))
             {
-                if (State.Drone)
+                if (State.Drone && State.Drone->MovementComp)
                 {
-                    TArray<UThrusterComponent*> Thrusters;
-                    State.Drone->GetComponents<UThrusterComponent>(Thrusters);
-
-                    // We only want a maximum of one detached thruster per episode.
                     bool bHasFailedThruster = false;
-                    TArray<UThrusterComponent*> HealthyThrusters;
-                    for (UThrusterComponent* Thruster : Thrusters)
+                    TArray<int32> HealthySlots;
+                    for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
                     {
-                        if (Thruster->IsDetached())
+                        UThrusterComponent* Thr = State.Drone->MovementComp->GetThrusterBySlotIndex(SlotIdx);
+                        if (Thr && Thr->IsDetached())
                         {
                             bHasFailedThruster = true;
                             break;
                         }
-                        else
+                        else if (Thr && Thr->IsOperational())
                         {
-                            HealthyThrusters.Add(Thruster);
+                            HealthySlots.Add(SlotIdx);
                         }
                     }
 
-                    if (!bHasFailedThruster && HealthyThrusters.Num() > 0)
+                    if (!bHasFailedThruster && HealthySlots.Num() > 0)
                     {
-                        // Pop one off
-                        int32 FailIdx = FMath::RandRange(0, HealthyThrusters.Num() - 1);
-                        UThrusterComponent* HitThruster = HealthyThrusters[FailIdx];
-
-                        // Apply a “catastrophic” normalized damage so:
-                        // 1) health definitely depletes (thruster detaches)
-                        // 2) we also get an impulse punch (ApplyNormalizedDamage always adds impulse)
+                        const int32 ChosenSlotIdx = HealthySlots[FMath::RandRange(0, HealthySlots.Num() - 1)];
+                        UThrusterComponent* HitThruster = State.Drone->MovementComp->GetThrusterBySlotIndex(ChosenSlotIdx);
                         if (HitThruster)
                         {
                             const FVector ImpulseDir = FMath::VRand();
                             const FVector HitLocation = HitThruster->GetComponentLocation();
-                            const float RawDamage = HitThruster->MaxHealth * 2.0f; // bigger than max HP by design
+                            const float RawDamage = HitThruster->MaxHealth * 2.0f;
                             HitThruster->ApplyNormalizedDamage(1.0f, ImpulseDir, RawDamage, HitLocation);
+
+                            State.bDisturbanceActive = true;
+                            State.bRecoveredFromDisturbance = false;
+                            State.ActiveDisturbanceType = TEXT("ThrusterDetach");
+                            State.DisturbanceTimestampSec = State.TimeInEpisode;
+                            State.DisturbanceSlotIndex = ChosenSlotIdx;
+                            State.TimeInStableRecoveryEnvelopeSec = 0.f;
+                            State.RecoveryDurationSec = -1.f;
+                            State.Drone->MovementComp->ComputeHoverTrimThrottle(&State.bHoverFeasibleAfterFailure);
                         }
 
-                        UE_LOG(LogTemp, Warning, TEXT("[Drone AI] Agent %d suffered a catastrophic thruster failure!"), State.AgentId);
+                        UE_LOG(LogTemp, Warning, TEXT("[Drone AI] Agent %d suffered thruster detachment on slot %s (HoverFeasible=%s)"),
+                            State.AgentId,
+                            *FDroneControlContract::SlotToShortName(FDroneControlContract::IndexToSlot(ChosenSlotIdx)).ToString(),
+                            State.bHoverFeasibleAfterFailure ? TEXT("YES") : TEXT("NO"));
                     }
                 }
             }
         }
 
         // --- IMPACT PUNCH LOGIC ---
-        // Randomly apply damage + impulse to either the drone body or a random thruster.
-        if (DroneConfig && DroneConfig->ImpactPunchChancePerSecond > 0.0f && !State.bRecentlyReset && !State.bTerminatedThisTick && State.Drone)
+        if (DroneConfig && EffectiveImpactChance > 0.0f && !State.bRecentlyReset && !State.bTerminatedThisTick && State.Drone)
         {
-            if (FMath::FRand() < (DroneConfig->ImpactPunchChancePerSecond * DeltaTime))
+            if (FMath::FRand() < (EffectiveImpactChance * DeltaTime))
             {
                 const bool bHitBody = (FMath::FRand() < DroneConfig->ImpactPunchBodyHitChance);
-
                 FVector ImpulseDir = FMath::VRand();
                 ImpulseDir *= FMath::Max(DroneConfig->ImpactPunchImpulseStrengthMultiplier, 0.0f);
 
+                UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody();
+
                 if (bHitBody)
                 {
-                    if (State.Drone->MeshComp)
+                    if (PhysBody)
                     {
-                        const FBoxSphereBounds Bounds = State.Drone->MeshComp->Bounds;
-                        const FVector Extent = Bounds.BoxExtent;
-                        const FVector RandomPoint =
-                            Bounds.Origin +
-                            FVector(
-                                FMath::FRandRange(-Extent.X, Extent.X),
-                                FMath::FRandRange(-Extent.Y, Extent.Y),
-                                FMath::FRandRange(-Extent.Z, Extent.Z));
+                        const FVector Extent = DroneConfig->PhysicsProfile.CollisionEnvelopeExtentsCm;
+                        const FVector LocalOffset(
+                            FMath::FRandRange(-Extent.X, Extent.X),
+                            FMath::FRandRange(-Extent.Y, Extent.Y),
+                            FMath::FRandRange(-Extent.Z, Extent.Z));
+                        const FVector ImpactWorldPt = PhysBody->GetComponentTransform().TransformPositionNoScale(LocalOffset);
 
                         const float BodyDamage =
                             FMath::RandRange(DroneConfig->ImpactPunchBodyDamageMin, DroneConfig->ImpactPunchBodyDamageMax);
 
                         if (BodyDamage > 0.f)
                         {
-                            State.Drone->MeshComp->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, RandomPoint);
+                            PhysBody->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, ImpactWorldPt);
                             State.Drone->ModifyBodyHealth(-BodyDamage);
+
+                            State.bDisturbanceActive = true;
+                            State.bRecoveredFromDisturbance = false;
+                            State.ActiveDisturbanceType = TEXT("Impulse");
+                            State.DisturbanceTimestampSec = State.TimeInEpisode;
+                            State.DisturbanceSlotIndex = INDEX_NONE;
+                            State.TimeInStableRecoveryEnvelopeSec = 0.f;
+                            State.RecoveryDurationSec = -1.f;
                         }
                     }
                 }
-                else
+                else if (State.Drone->MovementComp)
                 {
-                    TArray<UThrusterComponent*> Thrusters;
-                    State.Drone->GetComponents<UThrusterComponent>(Thrusters);
-
-                    TArray<UThrusterComponent*> CandidateThrusters;
-                    for (UThrusterComponent* Thr : Thrusters)
+                    TArray<int32> CandidateSlots;
+                    for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
                     {
+                        UThrusterComponent* Thr = State.Drone->MovementComp->GetThrusterBySlotIndex(SlotIdx);
                         if (Thr && !Thr->IsDetached())
                         {
-                            CandidateThrusters.Add(Thr);
+                            CandidateSlots.Add(SlotIdx);
                         }
                     }
 
-                    if (CandidateThrusters.Num() > 0)
+                    if (CandidateSlots.Num() > 0)
                     {
-                        const int32 HitIdx = FMath::RandRange(0, CandidateThrusters.Num() - 1);
-                        UThrusterComponent* HitThruster = CandidateThrusters[HitIdx];
+                        const int32 ChosenSlotIdx = CandidateSlots[FMath::RandRange(0, CandidateSlots.Num() - 1)];
+                        UThrusterComponent* HitThruster = State.Drone->MovementComp->GetThrusterBySlotIndex(ChosenSlotIdx);
                         if (HitThruster)
                         {
                             const FVector HitLocation = HitThruster->GetComponentLocation();
@@ -790,40 +762,45 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                                 DroneConfig->ImpactPunchThrusterDamageNormalizedMin,
                                 DroneConfig->ImpactPunchThrusterDamageNormalizedMax);
 
-                            // Convert normalized -> raw so the thruster always detaches if the configured
-                            // range is high enough, while impulse is applied regardless.
                             const float RawDamage = FMath::Clamp(NormalizedDamage, 0.f, 10.f) * HitThruster->MaxHealth;
                             HitThruster->ApplyNormalizedDamage(
                                 NormalizedDamage,
                                 ImpulseDir,
                                 RawDamage,
                                 HitLocation);
+
+                            State.bDisturbanceActive = true;
+                            State.bRecoveredFromDisturbance = false;
+                            State.ActiveDisturbanceType = HitThruster->IsDetached() ? TEXT("ThrusterDetach") : TEXT("HealthDegradation");
+                            State.DisturbanceTimestampSec = State.TimeInEpisode;
+                            State.DisturbanceSlotIndex = ChosenSlotIdx;
+                            State.TimeInStableRecoveryEnvelopeSec = 0.f;
+                            State.RecoveryDurationSec = -1.f;
+                            State.Drone->MovementComp->ComputeHoverTrimThrottle(&State.bHoverFeasibleAfterFailure);
                         }
                     }
-                    else
+                    else if (PhysBody)
                     {
-                        // No healthy thrusters: fall back to body hit.
-                        if (State.Drone->MeshComp)
+                        const float BodyDamage = FMath::RandRange(DroneConfig->ImpactPunchBodyDamageMin, DroneConfig->ImpactPunchBodyDamageMax);
+                        if (BodyDamage > 0.f)
                         {
-                            const float BodyDamage = FMath::RandRange(DroneConfig->ImpactPunchBodyDamageMin, DroneConfig->ImpactPunchBodyDamageMax);
-                            if (BodyDamage > 0.f)
-                            {
-                                State.Drone->MeshComp->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, State.Drone->MeshComp->GetComponentLocation());
-                                State.Drone->ModifyBodyHealth(-BodyDamage);
-                            }
+                            PhysBody->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, PhysBody->GetComponentLocation());
+                            State.Drone->ModifyBodyHealth(-BodyDamage);
                         }
                     }
                 }
             }
         }
 
-        if (DroneConfig && DroneConfig->WindStrength > 0.f && State.Drone)
+        if (DroneConfig && EffectiveWindStrength > 0.f && State.Drone)
         {
-            if (UPrimitiveComponent* RootComp = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+            if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
             {
-                RootComp->AddForce(CurrentWindDirection * DroneConfig->WindStrength * RootComp->GetMass());
+                PhysBody->AddForce(CurrentWindDirection * EffectiveWindStrength * PhysBody->GetMass());
             }
         }
+
+        UpdateDisturbanceRecoveryMetrics(State, DeltaTime);
 
         // --- 2. Global Timeout Check ---
         if (DroneConfig && State.TimeInEpisode >= DroneConfig->MaxEpisodeTime)
@@ -848,9 +825,9 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         // Near the episode target, accumulation is suspended so heading corrections are not truncated (Tier 3).
         if (!State.bTerminatedThisTick && DroneConfig)
         {
-            if (UPrimitiveComponent* RootComp = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+            if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
             {
-                const float YawRateDegPerSec = FMath::Abs(RootComp->GetPhysicsAngularVelocityInDegrees().Z);
+                const float YawRateDegPerSec = FMath::Abs(PhysBody->GetPhysicsAngularVelocityInDegrees().Z);
                 State.LastYawRateDegPerSec = YawRateDegPerSec;
 
                 const float DistXYSpinGate = FVector::Dist2D(State.Drone->GetActorLocation(), State.EpisodeTarget);
@@ -1265,6 +1242,8 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         float AvgCurrentThrottle = 0.f;
         float AvgDesiredGimbal = 0.f;
         float AvgCurrentGimbal = 0.f;
+        float AvgDesiredPitchGimbal = 0.f;
+        float AvgCurrentPitchGimbal = 0.f;
         for (const FDroneTrainingState& State : ActiveDrones)
         {
             if (State.Drone)
@@ -1291,6 +1270,8 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                     AvgCurrentThrottle += State.Drone->MovementComp->GetAverageAbsCurrentThrottle();
                     AvgDesiredGimbal += State.Drone->MovementComp->GetAverageAbsDesiredGimbal();
                     AvgCurrentGimbal += State.Drone->MovementComp->GetAverageAbsCurrentGimbal();
+                    AvgDesiredPitchGimbal += State.Drone->MovementComp->GetAverageAbsDesiredPitchGimbal();
+                    AvgCurrentPitchGimbal += State.Drone->MovementComp->GetAverageAbsCurrentPitchGimbal();
                 }
                 ValidDrones++;
             }
@@ -1317,20 +1298,28 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             AvgCurrentThrottle /= (float)ValidDrones;
             AvgDesiredGimbal /= (float)ValidDrones;
             AvgCurrentGimbal /= (float)ValidDrones;
+            AvgDesiredPitchGimbal /= (float)ValidDrones;
+            AvgCurrentPitchGimbal /= (float)ValidDrones;
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] AvgReward=%.2f Curriculum=%d Progress=%.1fcm/s YawRate=%.1fdeg/s YawErr=%.1fdeg Tilt=%.1fdeg Effort=%.3f Delta=%.3f Recovery=%.2f Target=%.3f Hover=%.3f Spin=%.3f Sensor=%.3f"),
                 ActiveAvg, (int32)CurrentTrainingPhase + 1, AvgProgressPerSec, AvgYawRateDegPerSec, AvgYawErrorDeg, AvgTiltDeg, AvgActionEffort, AvgActionDelta, AvgRecoverySignal, AvgTargetTerm, AvgHoverTerm, AvgSpinTerm, AvgSensorTerm);
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] OrientationJitter=%.4f (weight=%.3f)"),
                 AvgOrientationJitter, DroneConfig ? DroneConfig->RewardWeights.OrientationJitterPenaltyFactor : 0.f);
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] HeadingDrift=%.4f (weight=%.3f)"),
                 AvgHeadingDriftPenalty, DroneConfig ? DroneConfig->RewardWeights.HeadingDriftPenaltyFactor : 0.f);
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] Actuator AvgAbs DesiredThrottle=%.3f CurrentThrottle=%.3f DesiredGimbal=%.3f CurrentGimbal=%.3f"),
-                AvgDesiredThrottle, AvgCurrentThrottle, AvgDesiredGimbal, AvgCurrentGimbal);
+            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] Actuator AvgAbs DesiredThrottle=%.3f CurrentThrottle=%.3f DesiredYawGimb=%.3f CurrentYawGimb=%.3f DesiredPitchGimb=%.3f CurrentPitchGimb=%.3f"),
+                AvgDesiredThrottle, AvgCurrentThrottle, AvgDesiredGimbal, AvgCurrentGimbal, AvgDesiredPitchGimbal, AvgCurrentPitchGimbal);
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] SpeedDeficitPenalty=%.4f (weight=%.3f)"),
                 AvgSpeedDeficitPenalty, DroneConfig ? DroneConfig->RewardWeights.SpeedDeficitPenaltyFactor : 0.f);
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] OverspeedPenalty=%.4f (weight=%.3f)"),
                 AvgOverspeedPenalty, DroneConfig ? DroneConfig->RewardWeights.OverspeedSoftPenaltyFactor : 0.f);
 
-            // Runtime diagnostic: verify movement slot order matches canonical sorted component order.
+            if (Interactor)
+            {
+                UE_LOG(LogTemp, Warning, TEXT("[Drone AI RawActions] %s | ObsNaN=%lld ObsClamped=%lld"),
+                    *Interactor->GetRawActionDiagnosticsSummary(),
+                    Interactor->GetTotalNonFiniteObservationCount(),
+                    Interactor->GetTotalClampedObservationCount());
+            }
             const FDroneTrainingState* DiagnosticState = nullptr;
             for (const FDroneTrainingState& Candidate : ActiveDrones)
             {
@@ -1356,6 +1345,7 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                         DiagnosticState->AgentId, *MovementSig);
                 }
             }
+            // Note: Legacy unordered check replaced by fixed 4-slot signature above.
             else
             {
                 UE_LOG(LogTemp, Warning, TEXT("[ThrusterOrderCheckSkipped] No valid drone+movement state for this telemetry tick."));
@@ -1439,14 +1429,31 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             // already 0 here — this is a safe no-op.
             State.EpisodeReward += State.PendingReward; // flush any unprocessed discrete payouts
 
+            FString FinalReason = Reason;
+            if (Reason == "ENVIRONMENT REQUESTED RESET" && State.LastResetReason != "None")
+            {
+                FinalReason = State.LastResetReason;
+            }
+            State.LastCompletedEpisodeReason = FinalReason;
+            State.LastCompletedEpisodeReward = State.EpisodeReward;
+            State.LastCompletedEpisodeDurationSec = State.TimeInEpisode;
+
+            if (!Reason.Equals(TEXT("INITIAL SPAWN"), ESearchCase::CaseSensitive))
+            {
+                RollingEpisodeRewards.Add(State.EpisodeReward);
+                RollingEpisodeSuccesses.Add(FinalReason.Equals(TEXT("SUCCESS"), ESearchCase::CaseSensitive) ? 1 : 0);
+                if (RollingEpisodeRewards.Num() > RollingWindowCapacity)
+                {
+                    RollingEpisodeRewards.RemoveAt(0);
+                }
+                if (RollingEpisodeSuccesses.Num() > RollingWindowCapacity)
+                {
+                    RollingEpisodeSuccesses.RemoveAt(0);
+                }
+            }
+
             if (State.AgentId == 0)
             {
-                FString FinalReason = Reason;
-                if (Reason == "ENVIRONMENT REQUESTED RESET" && State.LastResetReason != "None")
-                {
-                    FinalReason = State.LastResetReason;
-                }
-
                 UE_LOG(LogTemp, Warning,
                     TEXT("[Agent 0] Episode done | Reason: %s | Reward: %.1f | Time: %.1fs | Detach: %d | 3D: %.0f XY: %.0f ZErr: %.0f"),
                     *FinalReason,
@@ -1524,13 +1531,24 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 State.PreviousYawDeg = R.Yaw;
             }
             State.LastResetReason = "None";
-            // Warm-start PreviousAction from the current action so the very first
-            // jitter comparison after this reset doesn't spike against cold zeros.
-            // On a cold boot PreviousAction == CurrentAction == zeros -> jitter = 0.
-            // On a restart (warm weights -> non-zero first action) this prevents
-            // the artificial jitter penalty that was poisoning early PPO steps.
-            State.PreviousAction = State.CurrentAction; // mirror current before we wipe it
-            State.CurrentAction.Init(0.5f, 8); // 0.5 warm-start to prevent inference cold-shock
+            State.ActiveDisturbanceType = NAME_None;
+            State.DisturbanceTimestampSec = -1.f;
+            State.DisturbanceSlotIndex = INDEX_NONE;
+            State.TimeInStableRecoveryEnvelopeSec = 0.f;
+            State.RecoveryDurationSec = -1.f;
+            State.bDisturbanceActive = false;
+            State.bRecoveredFromDisturbance = false;
+            State.bHoverFeasibleAfterFailure = true;
+
+            const float InitialTrim = (State.Drone && State.Drone->MovementComp)
+                ? State.Drone->MovementComp->ComputeHoverTrimThrottle()
+                : 0.5f;
+            const bool bUseResidual = UseHoverTrimResidualActionsForControl();
+            State.PreviousAction = FDroneControlContract::GetNeutralPreviousActionArray(InitialTrim, bUseResidual);
+            State.CurrentAction = State.PreviousAction;
+            State.RawPolicyAction = State.PreviousAction;
+            State.AppliedActuatorAction = FDroneControlContract::GetNeutralAppliedActionArray(InitialTrim);
+            State.LatestObservation.Init(0.f, DroneSchemaConstants::ObservationDim);
             State.PreviousVelocity = FVector::ZeroVector;
 
             // --- OBSTACLE RESPAWN DRAIN COUNTER ---
@@ -1607,6 +1625,9 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                     // else: leave at 0 — observations will be {0, 0}, NN learns "no limit" context
                 }
 
+                const bool bCalmPhase1 = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+                    && (!DroneConfig || DroneConfig->bEnforceCalmPhase1Baseline);
+                const float MaxCalmTilt = DroneConfig ? DroneConfig->BaselinePhase1MaxSpawnTiltDeg : 5.f;
                 const float SpawnTiltMax = DroneConfig
                     ? FMath::Max(DroneConfig->MaxAllowedTiltDeg - 5.f, 15.f)
                     : 30.f;
@@ -1614,18 +1635,16 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                     const float Magnitude = FMath::RandRange(15.f, SpawnTiltMax);
                     return FMath::RandBool() ? Magnitude : -Magnitude;
                 };
-                
-                float RandomPitch = GetBiModalRandomTilt();
-                float RandomRoll  = GetBiModalRandomTilt();
-                float RandomYaw   = FMath::RandRange(0.f, 360.f);
-                FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
+
+                const float RandomPitch = bCalmPhase1 ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : GetBiModalRandomTilt();
+                const float RandomRoll  = bCalmPhase1 ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : GetBiModalRandomTilt();
+                const float RandomYaw   = FMath::RandRange(0.f, 360.f);
+                const FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
 
                 State.Drone->SetActorLocationAndRotation(State.SpawnLocation + Offset, SpawnRotation, false, nullptr, ETeleportType::TeleportPhysics);
-                if (UPrimitiveComponent* PhysComp = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+                if (UPrimitiveComponent* PhysComp = State.Drone->GetPhysicsBody())
                 {
-                    // INFERENCE FREEZE SHATTER: Give the drone a microscopic initial downward velocity.
-                    // This prevents the imported RNN model from mathematically collapsing into a zero-state paralyzation when it lacks training noise.
-                    PhysComp->SetPhysicsLinearVelocity(FVector(0.f, 0.f, -50.f));
+                    PhysComp->SetPhysicsLinearVelocity(bCalmPhase1 ? FVector::ZeroVector : FVector(0.f, 0.f, -50.f));
                     PhysComp->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
                 }
 
@@ -1641,42 +1660,52 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 if (State.Drone->MovementComp)
                 {
                     State.Drone->MovementComp->ResetMovementState();
+                    const float ResetTrim = State.Drone->MovementComp->ComputeHoverTrimThrottle(&State.bHoverFeasibleAfterFailure);
+                    State.PreviousAction = FDroneControlContract::GetNeutralPreviousActionArray(ResetTrim, UseHoverTrimResidualActionsForControl());
+                    State.CurrentAction = State.PreviousAction;
+                    State.RawPolicyAction = State.PreviousAction;
+                    State.AppliedActuatorAction = FDroneControlContract::GetNeutralAppliedActionArray(ResetTrim);
                 }
 
-                // Optional curriculum: start some episodes with a detached thruster so the policy
-                // learns to rely on gimbals and asymmetric control for hovering/recovery.
+                // Optional curriculum: start some episodes with a detached thruster (disabled in calm Phase 1).
                 const bool bPhase1 = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly);
-                const bool bCanStartDetach = DroneConfig
+                const bool bAllowStartDetach = DroneConfig
                     && DroneConfig->StartWithDetachedThrusterChance > 0.f
-                    && (!bPhase1 || DroneConfig->bAllowStartDetachInPhase1);
+                    && (!bPhase1 || (DroneConfig->bAllowStartDetachInPhase1 && !DroneConfig->bEnforceCalmPhase1Baseline));
 
                 State.bEpisodeStartedWithDetach = false;
-                if (bCanStartDetach && FMath::FRand() < DroneConfig->StartWithDetachedThrusterChance)
+                if (bAllowStartDetach && FMath::FRand() < DroneConfig->StartWithDetachedThrusterChance && State.Drone->MovementComp)
                 {
-                    TArray<UThrusterComponent*> Thrusters;
-                    State.Drone->GetComponents<UThrusterComponent>(Thrusters);
-
-                    TArray<UThrusterComponent*> HealthyThrusters;
-                    for (UThrusterComponent* Thr : Thrusters)
+                    TArray<int32> HealthySlots;
+                    for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
                     {
+                        UThrusterComponent* Thr = State.Drone->MovementComp->GetThrusterBySlotIndex(SlotIdx);
                         if (Thr && Thr->IsOperational())
                         {
-                            HealthyThrusters.Add(Thr);
+                            HealthySlots.Add(SlotIdx);
                         }
                     }
 
-                    if (HealthyThrusters.Num() > 0)
+                    if (HealthySlots.Num() > 0)
                     {
-                        const int32 FailIdx = FMath::RandRange(0, HealthyThrusters.Num() - 1);
-
-                        HealthyThrusters[FailIdx]->DetachAndFall();
-                        State.bEpisodeStartedWithDetach = true;
-                        //HealthyThrusters[FailIdx]->FailThruster();
-
-                        if (State.AgentId == 0)
+                        const int32 ChosenSlot = HealthySlots[FMath::RandRange(0, HealthySlots.Num() - 1)];
+                        UThrusterComponent* FailThr = State.Drone->MovementComp->GetThrusterBySlotIndex(ChosenSlot);
+                        if (FailThr)
                         {
-                            UE_LOG(LogTemp, Warning, TEXT("[Training] StartDetachedThruster: detached %s"),
-                                *HealthyThrusters[FailIdx]->GetName());
+                            FailThr->DetachAndFall();
+                            State.bEpisodeStartedWithDetach = true;
+                            State.bDisturbanceActive = true;
+                            State.ActiveDisturbanceType = TEXT("ThrusterDetach");
+                            State.DisturbanceTimestampSec = 0.f;
+                            State.DisturbanceSlotIndex = ChosenSlot;
+                            State.Drone->MovementComp->ComputeHoverTrimThrottle(&State.bHoverFeasibleAfterFailure);
+
+                            if (State.AgentId == 0)
+                            {
+                                UE_LOG(LogTemp, Warning, TEXT("[Training] StartDetachedThruster: detached slot %s (%s)"),
+                                    *FDroneControlContract::SlotToShortName(FDroneControlContract::IndexToSlot(ChosenSlot)).ToString(),
+                                    *FailThr->GetName());
+                            }
                         }
                     }
                 }
@@ -1935,12 +1964,15 @@ void ADroneTrainingManager::SavePolicyToAsset()
 	    return;
 	}
 
-	// Snapshot paths: pure binary files written directly to disk.
-	// This is the PRIMARY save — completely bypasses the UObject/UPackage/PIE-teardown system.
-	// Even if the UAsset save fails, the snapshot guarantees the weights survive.
-	FString PolicySnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("PolicyNet.onnx");
-	FString CriticSnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("CriticNet.onnx");
-	IFileManager::Get().MakeDirectory(*FPaths::GetPath(PolicySnapshotPath), /*bTree=*/true);
+	const FString SaveDir = ActiveCheckpointDirectory.IsEmpty() ? ResolveCheckpointDirectory() : ActiveCheckpointDirectory;
+	const FString PolicySnapshotPath = SaveDir / TEXT("PolicyNet.onnx");
+	const FString CriticSnapshotPath = SaveDir / TEXT("CriticNet.onnx");
+	IFileManager::Get().MakeDirectory(*SaveDir, /*bTree=*/true);
+
+	const ADronePawn* SampleDrone = (ActiveDrones.Num() > 0) ? ActiveDrones[0].Drone : nullptr;
+	const FDroneCheckpointMetadata Meta = DroneLearningPolicyInit::BuildExpectedMetadata(
+		DroneConfig, SampleDrone, GetPhaseDisplayName(CurrentTrainingPhase));
+	DroneLearningPolicyInit::WriteCheckpointMetadata(SaveDir, Meta);
 
 	// --- Step 1a: SNAPSHOT SAVE (PRIMARY — guaranteed binary write to filesystem) ---
 	if (Policy)
@@ -1951,18 +1983,16 @@ void ADroneTrainingManager::SavePolicyToAsset()
 			LivePolicyNet->SaveNetworkToSnapshot(FP);
 			UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Policy snapshot written to: %s"), *PolicySnapshotPath);
 		}
-		// ROOT CAUSE FIX: Also save Encoder and Decoder so they can be restored on restart.
-		// Python trains all 4 networks; without these snapshots the encoder resets each session.
 		if (ULearningAgentsNeuralNetwork* LiveEncoderNet = Policy->GetEncoderNetworkAsset())
 		{
-			FString EncoderSnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("EncoderNet.onnx");
+			const FString EncoderSnapshotPath = SaveDir / TEXT("EncoderNet.onnx");
 			FFilePath FP; FP.FilePath = EncoderSnapshotPath;
 			LiveEncoderNet->SaveNetworkToSnapshot(FP);
 			UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Encoder snapshot written to: %s"), *EncoderSnapshotPath);
 		}
 		if (ULearningAgentsNeuralNetwork* LiveDecoderNet = Policy->GetDecoderNetworkAsset())
 		{
-			FString DecoderSnapshotPath = FPaths::ProjectSavedDir() / TEXT("DroneTraining") / TEXT("DecoderNet.onnx");
+			const FString DecoderSnapshotPath = SaveDir / TEXT("DecoderNet.onnx");
 			FFilePath FP; FP.FilePath = DecoderSnapshotPath;
 			LiveDecoderNet->SaveNetworkToSnapshot(FP);
 			UE_LOG(LogTemp, Warning, TEXT("DroneTrainingManager: Decoder snapshot written to: %s"), *DecoderSnapshotPath);
@@ -2606,9 +2636,9 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
         // angVelPenalty uses X/Y only so we do not double-count yaw with YawAngularVelocityPenaltyFactor.
         float angVelPenalty = 0.f;
         float yawSpinPenalty = 0.f;
-        if (UPrimitiveComponent* RootComp = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+        if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
         {
-            const FVector angVelDeg = RootComp->GetPhysicsAngularVelocityInDegrees();
+            const FVector angVelDeg = PhysBody->GetPhysicsAngularVelocityInDegrees();
             const float rollPitchSpinMag = FVector(angVelDeg.X, angVelDeg.Y, 0.f).Size();
             const float yawSpeed = FMath::Abs(angVelDeg.Z);
             State.LastYawRateDegPerSec = yawSpeed;
@@ -2805,29 +2835,28 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
         State.PreviousAction = State.CurrentAction;
 
         float effortPenalty = 0.f;
-        if (State.CurrentAction.Num() > 0)
+        const TArray<float>& EffortSource = (State.AppliedActuatorAction.Num() >= 4) ? State.AppliedActuatorAction : State.CurrentAction;
+        if (EffortSource.Num() > 0)
         {
             float ThrusterSum = 0.f;
             int32 ThrusterCount = 0;
-            for (int32 ActionIdx = 0; ActionIdx < State.CurrentAction.Num() && ActionIdx < 4; ++ActionIdx)
+            for (int32 ActionIdx = 0; ActionIdx < EffortSource.Num() && ActionIdx < 4; ++ActionIdx)
             {
-                ThrusterSum += FMath::Clamp(State.CurrentAction[ActionIdx], 0.f, 1.f);
+                ThrusterSum += FMath::Clamp(EffortSource[ActionIdx], 0.f, 1.f);
                 ThrusterCount++;
             }
             if (ThrusterCount > 0)
             {
                 const float AvgThrust = ThrusterSum / ThrusterCount;
-                // Attenuate effort penalty based on kinematic freedom.
-                // 0.15 floor ensures the drone can't exploit 100% throttle while hovering.
                 const float EffortAttenuation = 1.f - (KinematicFreedom * 0.85f);
                 effortPenalty = FMath::Square(AvgThrust) * EffortAttenuation;
             }
         }
 
         float tiltRatePenalty = 0.f;
-        if (UPrimitiveComponent* RootComp = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+        if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
         {
-            const FVector LocalAngVel = State.Drone->GetActorTransform().InverseTransformVectorNoScale(RootComp->GetPhysicsAngularVelocityInDegrees());
+            const FVector LocalAngVel = PhysBody->GetComponentTransform().InverseTransformVectorNoScale(PhysBody->GetPhysicsAngularVelocityInDegrees());
             const float RollPitchRate = FMath::Sqrt(FMath::Square(LocalAngVel.X) + FMath::Square(LocalAngVel.Y));
             const float MaxRate = FMath::Max(DroneConfig->MaxRollPitchRateDegPerSec, 1.f);
             const float RateExcess = FMath::Max(0.f, RollPitchRate - MaxRate) / MaxRate;
@@ -2836,16 +2865,14 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
             tiltRatePenalty *= (1.f - (KinematicFreedom * TiltFreedomAtten * 0.80f));
         }
 
-        // Detached-thruster recovery reward: only active when at least one thruster is detached.
-        // Encourages stable hover and controlled recovery under asymmetric thrust.
+        // Detached-thruster recovery reward: only active when at least one thruster is detached AND recovery is physically feasible.
         float detachedRecoveryReward = 0.f;
+        if (State.bHoverFeasibleAfterFailure && State.Drone->MovementComp)
         {
-            TArray<UThrusterComponent*> Thrusters;
-            State.Drone->GetComponents<UThrusterComponent>(Thrusters);
             bool bHasDetached = false;
-            for (UThrusterComponent* Thr : Thrusters)
+            for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
             {
-                if (Thr && Thr->IsDetached())
+                if (!State.Drone->MovementComp->IsSlotOperational(SlotIdx))
                 {
                     bHasDetached = true;
                     break;
@@ -3003,8 +3030,10 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
             // This guarantees an instant positive gradient for fighting back, circumventing 
             // the initial velocity=0 dilemma where `sensorRelief` hasn't kicked in yet.
             float ThrusterSum = 0.f;
-            for (float out : State.CurrentAction) { ThrusterSum += FMath::Clamp(out, 0.f, 1.f); }
-            float AvgThrust = ThrusterSum / FMath::Max(1, State.CurrentAction.Num());
+            const TArray<float>& ScrapeSource = (State.AppliedActuatorAction.Num() >= 4) ? State.AppliedActuatorAction : State.CurrentAction;
+            const int32 NumMotors = FMath::Min(4, ScrapeSource.Num());
+            for (int32 mIdx = 0; mIdx < NumMotors; ++mIdx) { ThrusterSum += FMath::Clamp(ScrapeSource[mIdx], 0.f, 1.f); }
+            float AvgThrust = ThrusterSum / FMath::Max(1, NumMotors);
             
             // Generate a massive localized bonus (+3.0 per tick at full throttle) to break the freeze.
             sensorPenalty += AvgThrust * 3.0f * PenaltyScale;
@@ -3124,12 +3153,314 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
         }
         
         // Track physics vector for neural network latency modeling
-        if (UPrimitiveComponent* PC = Cast<UPrimitiveComponent>(State.Drone->GetRootComponent()))
+        if (UPrimitiveComponent* PC = State.Drone->GetPhysicsBody())
         {
              State.PreviousVelocity = PC->GetPhysicsLinearVelocity();
         }
 
         State.EpisodeReward += State.LastStepReward;
         State.PendingReward = 0.f; // Wipe back down to zero to prevent snowballing
+    }
+}
+
+void ADroneTrainingManager::StoreAgentActionTelemetry(
+    int32 AgentId,
+    const TArray<float>& RawActions,
+    const TArray<float>& LogicalCommands,
+    const TArray<float>& AppliedActuators,
+    int32 NonFiniteCount,
+    int32 ClampedCount)
+{
+    for (FDroneTrainingState& State : ActiveDrones)
+    {
+        if (State.AgentId == AgentId)
+        {
+            State.RawPolicyAction = RawActions;
+            State.CurrentAction = LogicalCommands;
+            State.AppliedActuatorAction = AppliedActuators;
+            State.LastNonFiniteActCount = NonFiniteCount;
+            State.LastClampedActCount = ClampedCount;
+            break;
+        }
+    }
+}
+
+void ADroneTrainingManager::StoreAgentObservationTelemetry(
+    int32 AgentId,
+    const TArray<float>& Observation,
+    int32 NonFiniteCount,
+    int32 ClampedCount)
+{
+    for (FDroneTrainingState& State : ActiveDrones)
+    {
+        if (State.AgentId == AgentId)
+        {
+            State.LatestObservation = Observation;
+            State.LastNonFiniteObsCount = NonFiniteCount;
+            State.LastClampedObsCount = ClampedCount;
+            break;
+        }
+    }
+}
+
+bool ADroneTrainingManager::UseHoverTrimResidualActionsForControl() const
+{
+    return DroneConfig ? DroneConfig->bUseHoverTrimResidualActions : true;
+}
+
+float ADroneTrainingManager::GetResidualThrottleHalfRangeForControl() const
+{
+    return DroneConfig ? DroneConfig->ResidualThrottleHalfRange : 0.55f;
+}
+
+const FDroneTrainingState* ADroneTrainingManager::FindTrainingStateForDrone(const ADronePawn* Drone) const
+{
+    if (!Drone)
+    {
+        return nullptr;
+    }
+    for (const FDroneTrainingState& State : ActiveDrones)
+    {
+        if (State.Drone == Drone)
+        {
+            return &State;
+        }
+    }
+    return nullptr;
+}
+
+float ADroneTrainingManager::GetRollingMeanEpisodeReward() const
+{
+    if (RollingEpisodeRewards.IsEmpty())
+    {
+        return 0.f;
+    }
+    double Sum = 0.0;
+    for (float V : RollingEpisodeRewards)
+    {
+        Sum += V;
+    }
+    return static_cast<float>(Sum / static_cast<double>(RollingEpisodeRewards.Num()));
+}
+
+float ADroneTrainingManager::GetRollingSuccessRate() const
+{
+    if (RollingEpisodeSuccesses.IsEmpty())
+    {
+        return 0.f;
+    }
+    int32 Hits = 0;
+    for (uint8 S : RollingEpisodeSuccesses)
+    {
+        Hits += S ? 1 : 0;
+    }
+    return static_cast<float>(Hits) / static_cast<float>(RollingEpisodeSuccesses.Num());
+}
+
+FString ADroneTrainingManager::ResolveCheckpointDirectory() const
+{
+    const FName ProfileId = DroneConfig ? DroneConfig->PhysicsProfile.ProfileId : FName(TEXT("ArcDrone_StandardQuad_v1"));
+    return DroneLearningPolicyInit::GetVersionedSnapshotDirectory(ProfileId, UseHoverTrimResidualActionsForControl());
+}
+
+FString ADroneTrainingManager::GetPhaseDisplayName(EDroneTrainingPhase Phase) const
+{
+    switch (Phase)
+    {
+    case EDroneTrainingPhase::Phase1_PositionOnly:         return TEXT("Phase 1: Position Only");
+    case EDroneTrainingPhase::Phase2_FixedYaw:             return TEXT("Phase 2: Fixed Yaw");
+    case EDroneTrainingPhase::Phase3_FullDecoupling:       return TEXT("Phase 3: Full Decoupling");
+    case EDroneTrainingPhase::Phase4_MovingLookAtTracking: return TEXT("Phase 4: Moving Look-At Tracking");
+    case EDroneTrainingPhase::Phase5_ContinuousPatrol:     return TEXT("Phase 5: Continuous Patrol");
+    case EDroneTrainingPhase::Phase6_NavMeshCorridor:      return TEXT("Phase 6: NavMesh Corridor");
+    default:                                               return TEXT("Unknown");
+    }
+}
+
+void ADroneTrainingManager::LogEffectiveStartupConfiguration(const ADronePawn* SampleDrone) const
+{
+    const FString PhaseName = GetPhaseDisplayName(CurrentTrainingPhase);
+    const bool bUseResidual = UseHoverTrimResidualActionsForControl();
+    const float Wind = DroneConfig ? DroneConfig->WindStrength : 0.f;
+    const float Gust = DroneConfig ? DroneConfig->WindGustInterval : 0.f;
+    const float FailChance = DroneConfig ? DroneConfig->ThrusterFailureChancePerSecond : 0.f;
+    const float StartDetach = DroneConfig ? DroneConfig->StartWithDetachedThrusterChance : 0.f;
+    const bool bAllowP1Detach = DroneConfig ? DroneConfig->bAllowStartDetachInPhase1 : false;
+    const float ImpactChance = DroneConfig ? DroneConfig->ImpactPunchChancePerSecond : 0.f;
+    const float MaxSpeed = DroneConfig ? DroneConfig->MaxAllowedSpeed : 2000.f;
+    const float MinSpeed = DroneConfig ? DroneConfig->MinTrainingSpeedLimit : 0.f;
+    const float EnvelopeR = DroneConfig ? DroneConfig->GetEffectiveEnvelopeRadiusCm() : 200.f;
+
+    UE_LOG(LogTemp, Warning, TEXT("========== DRONE TRAINING EFFECTIVE CONFIG =========="));
+    UE_LOG(LogTemp, Warning, TEXT("  Phase           : %s"), *PhaseName);
+    UE_LOG(LogTemp, Warning, TEXT("  Mode            : %s"),
+        bRunDeterministicActuatorCalibration ? TEXT("CALIBRATION (Step A Deterministic)") :
+        (bIsTraining ? TEXT("TRAINING (PPO + Python)") : TEXT("INFERENCE (policy frozen)")));
+    UE_LOG(LogTemp, Warning, TEXT("  Schema          : Obs=v%d(%d floats) | Act=v%d(%d floats, %s)"),
+        DroneSchemaConstants::ObservationSchemaVersion, DroneSchemaConstants::ObservationDim,
+        DroneSchemaConstants::ActionSchemaVersion, DroneSchemaConstants::NumActions,
+        *DroneSchemaConstants::GetActionContractName(bUseResidual));
+    UE_LOG(LogTemp, Warning, TEXT("  CheckpointDir   : %s | Status=%s"), *ActiveCheckpointDirectory, *CheckpointStatusMessage);
+    UE_LOG(LogTemp, Warning, TEXT("  Disturbances    : Wind=%.1f (Gust=%.1fs) | Fail/s=%.3f | StartDetach=%.2f (P1Allow=%s) | Impact/s=%.3f"),
+        Wind, Gust, FailChance, StartDetach, bAllowP1Detach ? TEXT("true") : TEXT("false"), ImpactChance);
+    UE_LOG(LogTemp, Warning, TEXT("  Targets & Speed : TargetR=[%.0f..%.0f]cm | SpeedLimit=[%.0f..%.0f]cm/s | EnvelopeR=%.0fcm"),
+        MinTargetRadius, MaxTargetRadius, MinSpeed, MaxSpeed, EnvelopeR);
+
+    if (SampleDrone)
+    {
+        const UPrimitiveComponent* PhysBody = SampleDrone->GetPhysicsBody();
+        const FVector COM = PhysBody ? PhysBody->GetCenterOfMass() : FVector::ZeroVector;
+        UE_LOG(LogTemp, Warning, TEXT("  PhysicsBody     : Profile=%s | HullMass=%.2fkg | ConnectedAssemblies=%.2fkg | CoupledTotal=%.2fkg | COM=(%.1f,%.1f,%.1f)"),
+            *SampleDrone->PhysicsProfile.ProfileId.ToString(),
+            SampleDrone->GetHullMassKg(),
+            SampleDrone->GetConnectedAssembliesMassKg(),
+            SampleDrone->GetTotalCoupledSystemMassKg(),
+            COM.X, COM.Y, COM.Z);
+
+        if (SampleDrone->MovementComp)
+        {
+            bool bHoverFeasible = false;
+            const float HoverTrim = SampleDrone->MovementComp->ComputeHoverTrimThrottle(&bHoverFeasible);
+            UE_LOG(LogTemp, Warning, TEXT("  ThrusterLayout  : Valid4Slot=%s | HoverTrim=%.3f (Feasible=%s) | Slots=%s"),
+                SampleDrone->MovementComp->HasValidFourSlotLayout() ? TEXT("YES") : TEXT("NO"),
+                HoverTrim,
+                bHoverFeasible ? TEXT("YES") : TEXT("NO"),
+                *SampleDrone->MovementComp->GetThrusterOrderSignature());
+        }
+    }
+
+    if (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly &&
+        (Wind > 0.f || FailChance > 0.f || StartDetach > 0.f || ImpactChance > 0.f))
+    {
+        UE_LOG(LogTemp, Error,
+            TEXT("[BaselineGuard] Phase 1 has non-zero disturbances configured in DroneConfig (bEnforceCalmPhase1Baseline=%s). Keep disturbances 0 for baseline hover/position calibration."),
+            (DroneConfig && DroneConfig->bEnforceCalmPhase1Baseline) ? TEXT("TRUE (suppressed)") : TEXT("FALSE (ACTIVE!)"));
+    }
+    UE_LOG(LogTemp, Warning, TEXT("====================================================="));
+}
+
+void ADroneTrainingManager::UpdateDisturbanceRecoveryMetrics(FDroneTrainingState& State, float DeltaTime)
+{
+    if (!State.bDisturbanceActive || !State.Drone || !DroneConfig)
+    {
+        return;
+    }
+
+    UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody();
+    if (!PhysBody)
+    {
+        return;
+    }
+
+    const FRotator Rot = PhysBody->GetComponentRotation();
+    const float AbsTilt = FMath::Max(FMath::Abs(FMath::UnwindDegrees(Rot.Pitch)), FMath::Abs(FMath::UnwindDegrees(Rot.Roll)));
+    const float AngRateMag = PhysBody->GetPhysicsAngularVelocityInDegrees().Size();
+    const float Speed = PhysBody->GetPhysicsLinearVelocity().Size();
+
+    const bool bInStableEnvelope =
+        AbsTilt <= (DroneConfig->MaxAllowedTiltDeg * 0.5f)
+        && AngRateMag <= DroneConfig->MaxRollPitchRateDegPerSec
+        && Speed <= 300.f;
+
+    static constexpr float RequiredRecoveryHoldSec = 1.0f;
+    if (bInStableEnvelope)
+    {
+        State.TimeInStableRecoveryEnvelopeSec += DeltaTime;
+        if (!State.bRecoveredFromDisturbance && State.TimeInStableRecoveryEnvelopeSec >= RequiredRecoveryHoldSec)
+        {
+            State.bRecoveredFromDisturbance = true;
+            State.RecoveryDurationSec = FMath::Max(0.f, State.TimeInEpisode - State.DisturbanceTimestampSec);
+            UE_LOG(LogTemp, Log, TEXT("[Recovery] Agent %d recovered from %s in %.2fs"),
+                State.AgentId, *State.ActiveDisturbanceType.ToString(), State.RecoveryDurationSec);
+        }
+    }
+    else if (!State.bRecoveredFromDisturbance)
+    {
+        State.TimeInStableRecoveryEnvelopeSec = 0.f;
+    }
+}
+
+void ADroneTrainingManager::StepDeterministicActuatorCalibration(float DeltaTime)
+{
+    CalibrationElapsedSec += DeltaTime;
+    const int32 Stage = FMath::FloorToInt(CalibrationElapsedSec / 2.0f) % 12;
+
+    for (FDroneTrainingState& State : ActiveDrones)
+    {
+        if (!State.Drone || !State.Drone->MovementComp)
+        {
+            continue;
+        }
+
+        TArray<float> Throttles;
+        TArray<float> YawGimbals;
+        TArray<float> PitchGimbals;
+        Throttles.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+        YawGimbals.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+        PitchGimbals.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+
+        const float HoverTrim = State.Drone->MovementComp->ComputeHoverTrimThrottle();
+        if (Stage < 4)
+        {
+            // Stages 0..3: test each slot individually at 0.35 throttle + zero gimbal.
+            Throttles[Stage] = 0.35f;
+        }
+        else if (Stage == 4)
+        {
+            // Stage 4: collective calibrated hover trim (expect near-neutral Z hold, zero torque).
+            for (int32 i = 0; i < 4; ++i) Throttles[i] = HoverTrim;
+        }
+        else if (Stage == 5)
+        {
+            // Stage 5: positive yaw/lateral gimbal symmetry (+1.0 on all slots).
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; YawGimbals[i] = 1.0f; }
+        }
+        else if (Stage == 6)
+        {
+            // Stage 6: negative yaw/lateral gimbal symmetry (-1.0 on all slots).
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; YawGimbals[i] = -1.0f; }
+        }
+        else if (Stage == 7)
+        {
+            // Stage 7: positive pitch gimbal symmetry (+1.0 on all slots).
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; PitchGimbals[i] = 1.0f; }
+        }
+        else if (Stage == 8)
+        {
+            // Stage 8: negative pitch gimbal symmetry (-1.0 on all slots).
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; PitchGimbals[i] = -1.0f; }
+        }
+        else if (Stage == 9)
+        {
+            // Stage 9: hold neutral hover trim.
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; }
+        }
+        else
+        {
+            // Stages 10..11: reset all agents cleanly before repeating.
+            if (Stage != LastCalibrationStage)
+            {
+                ResetAgent(State.AgentId, TEXT("CALIBRATION_CYCLE_RESET"));
+            }
+            for (int32 i = 0; i < 4; ++i) { Throttles[i] = HoverTrim; }
+        }
+
+        State.Drone->MovementComp->SetDesiredThrottles(Throttles);
+        State.Drone->MovementComp->SetDesiredGimbalTargets(YawGimbals);
+        State.Drone->MovementComp->SetDesiredPitchGimbalTargets(PitchGimbals);
+    }
+
+    if (Stage != LastCalibrationStage)
+    {
+        LastCalibrationStage = Stage;
+        if (ActiveDrones.Num() > 0 && ActiveDrones[0].Drone && ActiveDrones[0].Drone->MovementComp)
+        {
+            const ADronePawn* D = ActiveDrones[0].Drone;
+            UPrimitiveComponent* Body = D->GetPhysicsBody();
+            const FVector Vel = Body ? Body->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+            const FVector Ang = Body ? Body->GetPhysicsAngularVelocityInDegrees() : FVector::ZeroVector;
+            UE_LOG(LogTemp, Warning, TEXT("[Calibration Stage %d] Vel=(%.1f,%.1f,%.1f)cm/s AngVel=(%.1f,%.1f,%.1f)deg/s HoverTrim=%.3f"),
+                Stage, Vel.X, Vel.Y, Vel.Z, Ang.X, Ang.Y, Ang.Z, D->MovementComp->ComputeHoverTrimThrottle());
+        }
     }
 }

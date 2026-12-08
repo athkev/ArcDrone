@@ -8,7 +8,7 @@ public class MyProject : ModuleRules
 	{
 		PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
 		PublicIncludePaths.Add(Path.Combine(ModuleDirectory, ""));
-		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "AIModule", "LearningAgents", "LearningAgentsTraining", "Learning", "LearningTraining", "NavigationSystem", "Niagara" });
+		PublicDependencyModuleNames.AddRange(new string[] { "Core", "CoreUObject", "Engine", "InputCore", "AIModule", "LearningAgents", "LearningAgentsTraining", "Learning", "LearningTraining", "NavigationSystem", "Niagara", "UMG", "Slate", "SlateCore", "Json", "JsonUtilities" });
 
 		// UnrealEd is editor-only (safe: all usage is wrapped in #if WITH_EDITOR).
 		// Required for UEditorLoadingAndSavingUtils (FileHelpers.h) to flush .uasset files to disk.

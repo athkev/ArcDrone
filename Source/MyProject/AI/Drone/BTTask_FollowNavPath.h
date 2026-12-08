@@ -16,9 +16,18 @@ public:
 protected:
 	virtual EBTNodeResult::Type ExecuteTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 	virtual void TickTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory, float DeltaSeconds) override;
+	virtual EBTNodeResult::Type AbortTask(UBehaviorTreeComponent& OwnerComp, uint8* NodeMemory) override;
 
 	UPROPERTY(EditAnywhere, Category = "Navigation")
 	float AcceptanceRadius = 200.f;
+
+	/** Seconds to safely hover/hold before failing the task when a route is BlockedNoSafePath. */
+	UPROPERTY(EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.0"))
+	float BlockedGraceSeconds = 0.5f;
+
+	/** When true, holds current location on task abort so stale move targets do not persist. */
+	UPROPERTY(EditAnywhere, Category = "Navigation")
+	bool bHoldCurrentPositionOnAbort = true;
 
 	/** If enabled, require brief low-speed stabilization near target before task succeeds. */
 	UPROPERTY(EditAnywhere, Category = "Navigation|PilotAlignment")
@@ -37,6 +46,9 @@ protected:
 
 	UPROPERTY(EditAnywhere, Category = "Blackboard")
 	struct FBlackboardKeySelector IntermediateWaypointKey;
+
+	UPROPERTY(EditAnywhere, Category = "Blackboard")
+	struct FBlackboardKeySelector NavRouteStatusKey;
 
 	UPROPERTY(EditAnywhere, Category = "Debug")
 	bool bDrawPathDebug = false;
@@ -86,4 +98,7 @@ private:
 	bool bHasInterpolatedTarget = false;
 	FVector InterpolatedTargetLocation = FVector::ZeroVector;
 	float ArrivalHoldTimer = 0.f;
+	float BlockedElapsedSec = 0.f;
+	bool bHasSafeCommandTarget = false;
+	FVector LastSafeCommandTarget = FVector::ZeroVector;
 };

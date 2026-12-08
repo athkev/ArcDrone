@@ -1,196 +1,270 @@
 #include "DroneSensorComponent.h"
+#include "DronePawn.h"
+#include "ThrusterComponent.h"
+#include "DroneThrusterAssembly.h"
 #include "DrawDebugHelpers.h"
 #include "Engine/World.h"
 
-bool UDroneSensorComponent::GetClosestProximityHit(FHitResult& OutHit) const
-{
-    UWorld* World = GetWorld();
-    if (!World)
-    {
-        return false;
-    }
-
-    const FVector  Origin = GetComponentLocation();
-    const FRotator Rot    = GetComponentRotation();
-
-    FCollisionObjectQueryParams ObjectParams;
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
-    ObjectParams.AddObjectTypesToQuery(ECC_PhysicsBody);
-    ObjectParams.AddObjectTypesToQuery(ECC_Pawn);
-
-    FCollisionQueryParams QueryParams;
-    if (AActor* Owner = GetOwner())
-    {
-        QueryParams.AddIgnoredActor(Owner);
-    }
-
-    bool bFound = false;
-    float BestDistSq = BIG_NUMBER;
-    FHitResult BestHit;
-
-    for (const FVector& Dir : Directions)
-    {
-        const FVector WorldDir = Rot.RotateVector(Dir).GetSafeNormal();
-        const FVector End      = Origin + WorldDir * Range;
-
-        FHitResult Hit;
-        const bool bHit = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
-        if (!bHit)
-        {
-            continue;
-        }
-
-        const float DistSq = FVector::DistSquared(Origin, Hit.ImpactPoint);
-        if (!bFound || DistSq < BestDistSq)
-        {
-            bFound = true;
-            BestDistSq = DistSq;
-            BestHit    = Hit;
-        }
-    }
-
-    if (bFound)
-    {
-        OutHit = BestHit;
-    }
-    return bFound;
-}
-
 UDroneSensorComponent::UDroneSensorComponent()
 {
-    // USceneComponent — has a real world transform inherited from parent attachment.
-    // Tick is needed to self-draw debug lines every frame when bDrawDebugLines is true.
-    PrimaryComponentTick.bCanEverTick = true;
-    PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = true;
 
-    // --- 6 Primary Axes ---
-    Directions.Add(FVector( 1, 0, 0));   // Forward
-    Directions.Add(FVector(-1, 0, 0));   // Back
-    Directions.Add(FVector( 0, 1, 0));   // Right
-    Directions.Add(FVector( 0,-1, 0));   // Left
-    Directions.Add(FVector( 0, 0, 1));   // Up
-    Directions.Add(FVector( 0, 0,-1));   // Down
+	// --- 6 Primary Axes ---
+	Directions.Add(FVector( 1, 0, 0));   // Forward
+	Directions.Add(FVector(-1, 0, 0));   // Back
+	Directions.Add(FVector( 0, 1, 0));   // Right
+	Directions.Add(FVector( 0,-1, 0));   // Left
+	Directions.Add(FVector( 0, 0, 1));   // Up
+	Directions.Add(FVector( 0, 0,-1));   // Down
 
-    // --- 6 Face-Diagonal Rays (45 deg, one per axis-plane pair) ---
-    // Eliminates the diagonal blind spot where a 45-degree pillar approach
-    // would not register on any primary axis ray until contact.
-    Directions.Add(FVector( 1, 1, 0).GetSafeNormal());  // Forward-Right  (XY+)
-    Directions.Add(FVector( 1,-1, 0).GetSafeNormal());  // Forward-Left   (XY-)
-    Directions.Add(FVector( 1, 0, 1).GetSafeNormal());  // Forward-Up     (XZ+)
-    Directions.Add(FVector( 1, 0,-1).GetSafeNormal());  // Forward-Down   (XZ-)
-    Directions.Add(FVector( 0, 1, 1).GetSafeNormal());  // Right-Up       (YZ+)
-    Directions.Add(FVector( 0, 1,-1).GetSafeNormal());  // Right-Down     (YZ-)
+	// --- 6 Face-Diagonal Rays ---
+	Directions.Add(FVector( 1, 1, 0).GetSafeNormal());
+	Directions.Add(FVector( 1,-1, 0).GetSafeNormal());
+	Directions.Add(FVector( 1, 0, 1).GetSafeNormal());
+	Directions.Add(FVector( 1, 0,-1).GetSafeNormal());
+	Directions.Add(FVector( 0, 1, 1).GetSafeNormal());
+	Directions.Add(FVector( 0, 1,-1).GetSafeNormal());
 
-    // --- 4 Diagonal-Downward Rays (Corner downward spots) ---
-    Directions.Add(FVector( 1, 1,-1).GetSafeNormal());  // Forward-Right-Down
-    Directions.Add(FVector( 1,-1,-1).GetSafeNormal());  // Forward-Left-Down
-    Directions.Add(FVector(-1, 1,-1).GetSafeNormal());  // Backward-Right-Down
-    Directions.Add(FVector(-1,-1,-1).GetSafeNormal());  // Backward-Left-Down
-    // NOTE: Directions.Num() == 16. GetProximityReadings appends a 17th slot
-    //       (aggregate max) so the neural network has a combined worst-case scalar.
+	// --- 4 Diagonal-Downward Rays ---
+	Directions.Add(FVector( 1, 1,-1).GetSafeNormal());
+	Directions.Add(FVector( 1,-1,-1).GetSafeNormal());
+	Directions.Add(FVector(-1, 1,-1).GetSafeNormal());
+	Directions.Add(FVector(-1,-1,-1).GetSafeNormal());
+}
+
+void UDroneSensorComponent::ResolveAuthoritativeOriginAndRotation(FVector& OutOrigin, FRotator& OutRot) const
+{
+	if (const ADronePawn* Drone = Cast<ADronePawn>(GetOwner()))
+	{
+		if (const UPrimitiveComponent* Body = Drone->GetPhysicsBody())
+		{
+			const FTransform BodyXform = Body->GetComponentTransform();
+			OutOrigin = BodyXform.TransformPositionNoScale(GetRelativeLocation());
+			OutRot = (BodyXform.GetRotation() * GetRelativeRotation().Quaternion()).Rotator();
+			return;
+		}
+	}
+
+	OutOrigin = GetComponentLocation();
+	OutRot = GetComponentRotation();
+}
+
+void UDroneSensorComponent::BuildCollisionQueryParams(FCollisionObjectQueryParams& OutObjectParams, FCollisionQueryParams& OutQueryParams) const
+{
+	OutObjectParams = FCollisionObjectQueryParams();
+	OutObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
+	OutObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
+	OutObjectParams.AddObjectTypesToQuery(ECC_PhysicsBody);
+	OutObjectParams.AddObjectTypesToQuery(ECC_Pawn);
+
+	OutQueryParams = FCollisionQueryParams(SCENE_QUERY_STAT(DroneSensorRay), false);
+	if (AActor* Owner = GetOwner())
+	{
+		OutQueryParams.AddIgnoredActor(Owner);
+
+		TArray<UThrusterComponent*> Thrusters;
+		Owner->GetComponents<UThrusterComponent>(Thrusters);
+		for (const UThrusterComponent* Thr : Thrusters)
+		{
+			if (Thr && Thr->ThrusterAssemblyActor && IsValid(Thr->ThrusterAssemblyActor))
+			{
+				OutQueryParams.AddIgnoredActor(Thr->ThrusterAssemblyActor);
+			}
+		}
+	}
+}
+
+float UDroneSensorComponent::GetDirectionalEnvelopeClearanceCm(const FVector& LocalUnitDir) const
+{
+	if (!bUseDirectionalEnvelope)
+	{
+		return FMath::Max(DroneRadius, 1.f);
+	}
+
+	const FVector D = LocalUnitDir.GetSafeNormal();
+	const float Ex = FMath::Max(EnvelopeExtentsCm.X, 1.f);
+	const float Ey = FMath::Max(EnvelopeExtentsCm.Y, 1.f);
+	const float Ez = FMath::Max(EnvelopeExtentsCm.Z, 1.f);
+
+	const float InvSq =
+		FMath::Square(D.X / Ex) +
+		FMath::Square(D.Y / Ey) +
+		FMath::Square(D.Z / Ez);
+
+	return (InvSq > KINDA_SMALL_NUMBER) ? FMath::InvSqrt(InvSq) : FMath::Max(DroneRadius, 1.f);
+}
+
+bool UDroneSensorComponent::GetClosestProximityHit(FHitResult& OutHit) const
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return false;
+	}
+
+	FVector Origin;
+	FRotator Rot;
+	ResolveAuthoritativeOriginAndRotation(Origin, Rot);
+
+	FCollisionObjectQueryParams ObjectParams;
+	FCollisionQueryParams QueryParams;
+	BuildCollisionQueryParams(ObjectParams, QueryParams);
+
+	bool bFound = false;
+	float BestDistSq = BIG_NUMBER;
+	FHitResult BestHit;
+
+	for (const FVector& Dir : Directions)
+	{
+		const FVector WorldDir = Rot.RotateVector(Dir).GetSafeNormal();
+		const FVector End = Origin + WorldDir * Range;
+
+		FHitResult Hit;
+		if (!World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams))
+		{
+			continue;
+		}
+
+		const float DistSq = FVector::DistSquared(Origin, Hit.ImpactPoint);
+		if (!bFound || DistSq < BestDistSq)
+		{
+			bFound = true;
+			BestDistSq = DistSq;
+			BestHit = Hit;
+		}
+	}
+
+	if (bFound)
+	{
+		OutHit = BestHit;
+	}
+	return bFound;
 }
 
 void UDroneSensorComponent::GetProximityReadings(TArray<float>& OutReadings) const
 {
-    OutReadings.Empty();
-    UWorld* World = GetWorld();
-    if (!World) return;
+	OutReadings.Empty();
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
 
-    // Use the component's own world transform — always in sync with the physics body
-    // because USceneComponent inherits transform from its parent (DroneBody mesh).
-    const FVector    Origin  = GetComponentLocation();
-    const FRotator   Rot     = GetComponentRotation();
+	FVector Origin;
+	FRotator Rot;
+	ResolveAuthoritativeOriginAndRotation(Origin, Rot);
 
-    FHitResult Hit;
+	FCollisionObjectQueryParams ObjectParams;
+	FCollisionQueryParams QueryParams;
+	BuildCollisionQueryParams(ObjectParams, QueryParams);
 
-    // Explicitly select object types to hit.
-    // ECC_Pawn        — other drones (so they avoid each other mid-flight)
-    // ECC_PhysicsBody — obstacle pillars spawned by DroneObstacleSpawner
-    // ECC_WorldStatic / ECC_WorldDynamic — walls and level geometry
-    FCollisionObjectQueryParams ObjectParams;
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
-    ObjectParams.AddObjectTypesToQuery(ECC_PhysicsBody);
-    ObjectParams.AddObjectTypesToQuery(ECC_Pawn);
+	FHitResult Hit;
+	float WorstCaseDensity = 0.f;
 
-    FCollisionQueryParams QueryParams;
-    if (AActor* Owner = GetOwner()) { QueryParams.AddIgnoredActor(Owner); }
+	for (const FVector& Dir : Directions)
+	{
+		const FVector WorldDir = Rot.RotateVector(Dir).GetSafeNormal();
+		const FVector End = Origin + WorldDir * Range;
+		const bool bHit = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
 
-    float WorstCaseDensity = 0.f;
+		const float Clearance = GetDirectionalEnvelopeClearanceCm(Dir);
+		const float MappedDist = bHit
+			? FMath::Clamp((Hit.Distance - Clearance) / FMath::Max(0.1f, Range - Clearance), 0.0f, 1.0f)
+			: 1.f;
+		const float SignalDensity = bHit ? FMath::Pow(1.0f - MappedDist, 3.0f) : 0.0f;
 
-    // Fire all 12 directional rays (6 axes + 6 face diagonals)
-    for (const FVector& dir : Directions)
-    {
-        const FVector WorldDir = Rot.RotateVector(dir);
-        const FVector End      = Origin + WorldDir.GetSafeNormal() * Range;
-        const bool bHit        = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
-        const float mappedDist = bHit ? FMath::Clamp((Hit.Distance - DroneRadius) / FMath::Max(0.1f, Range - DroneRadius), 0.0f, 1.0f) : 1.f;
-        // Cubic density: 0 = clear, 1 = contact. Sharpened to prevent maxing out early.
-        const float signalDensity = bHit ? FMath::Pow(1.0f - mappedDist, 3.0f) : 0.0f;
-        OutReadings.Add(signalDensity);
-        WorstCaseDensity = FMath::Max(WorstCaseDensity, signalDensity);
-#if WITH_EDITOR
-        // Secondary draw — fires during training-manager steps.
-        // Primary every-frame draw is in TickComponent below.
-        if (bDrawDebugLines)
-        {
-            DrawDebugLine(World, Origin, End, bHit ? FColor::Red : FColor::Green, false, 0.05f);
-        }
-#endif
-    }
+		OutReadings.Add(SignalDensity);
+		WorstCaseDensity = FMath::Max(WorstCaseDensity, SignalDensity);
+	}
 
-    // Slot 17 (index 16): aggregate worst-case scalar.
-    OutReadings.Add(WorstCaseDensity);
+	// Slot 16: aggregate worst-case density scalar.
+	OutReadings.Add(WorstCaseDensity);
+}
+
+void UDroneSensorComponent::GetRayTelemetrySamples(TArray<FDroneSensorRaySample>& OutSamples) const
+{
+	OutSamples.Reset();
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	FVector Origin;
+	FRotator Rot;
+	ResolveAuthoritativeOriginAndRotation(Origin, Rot);
+
+	FCollisionObjectQueryParams ObjectParams;
+	FCollisionQueryParams QueryParams;
+	BuildCollisionQueryParams(ObjectParams, QueryParams);
+
+	OutSamples.Reserve(Directions.Num());
+	FHitResult Hit;
+	for (const FVector& Dir : Directions)
+	{
+		const FVector WorldDir = Rot.RotateVector(Dir).GetSafeNormal();
+		const FVector End = Origin + WorldDir * Range;
+		const bool bHit = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
+		const float Clearance = GetDirectionalEnvelopeClearanceCm(Dir);
+		const float MappedDist = bHit
+			? FMath::Clamp((Hit.Distance - Clearance) / FMath::Max(0.1f, Range - Clearance), 0.0f, 1.0f)
+			: 1.f;
+
+		FDroneSensorRaySample Sample;
+		Sample.LocalDirection = Dir.GetSafeNormal();
+		Sample.bHit = bHit;
+		Sample.HitDistanceCm = bHit ? Hit.Distance : Range;
+		Sample.NormalizedDensity = bHit ? FMath::Pow(1.0f - MappedDist, 3.0f) : 0.0f;
+		Sample.HitWorldPoint = bHit ? Hit.ImpactPoint : End;
+		OutSamples.Add(Sample);
+	}
 }
 
 void UDroneSensorComponent::TickComponent(
-    float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+	float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
-    Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
 
-    // Only fire raycasts + draw when debug lines are enabled.
-    // Cost is zero when flag is off (no branches entered).
-    if (!bDrawDebugLines) return;
+	if (!bDrawDebugLines)
+	{
+		return;
+	}
 
-    UWorld* World = GetWorld();
-    if (!World) return;
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
 
-    // Read directly from the component's own physics-inherited world transform.
-    const FVector  Origin = GetComponentLocation();
-    const FRotator Rot    = GetComponentRotation();
+	FVector Origin;
+	FRotator Rot;
+	ResolveAuthoritativeOriginAndRotation(Origin, Rot);
 
-    FCollisionObjectQueryParams ObjectParams;
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
-    ObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
-    ObjectParams.AddObjectTypesToQuery(ECC_PhysicsBody);
-    ObjectParams.AddObjectTypesToQuery(ECC_Pawn);
+	FCollisionObjectQueryParams ObjectParams;
+	FCollisionQueryParams QueryParams;
+	BuildCollisionQueryParams(ObjectParams, QueryParams);
 
-    FCollisionQueryParams QueryParams;
-    if (AActor* Owner = GetOwner()) { QueryParams.AddIgnoredActor(Owner); }
+	FHitResult Hit;
+	for (const FVector& Dir : Directions)
+	{
+		const FVector WorldDir = Rot.RotateVector(Dir).GetSafeNormal();
+		const FVector End = Origin + WorldDir * Range;
+		const bool bHit = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
 
-    FHitResult Hit;
-    for (const FVector& Dir : Directions)
-    {
-        const FVector WorldDir = Rot.RotateVector(Dir);
-        const FVector End      = Origin + WorldDir.GetSafeNormal() * Range;
-        const bool    bHit     = World->LineTraceSingleByObjectType(Hit, Origin, End, ObjectParams, QueryParams);
+		FColor Color = FColor::Green;
+		if (bHit)
+		{
+			const float Clearance = GetDirectionalEnvelopeClearanceCm(Dir);
+			const float MappedDist = FMath::Clamp((Hit.Distance - Clearance) / FMath::Max(0.1f, Range - Clearance), 0.0f, 1.0f);
+			const float Density = FMath::Pow(1.0f - MappedDist, 3.0f);
+			Color = (Density > 0.5f) ? FColor::Red : FColor::Yellow;
+		}
 
-        // Green = clear, Yellow = detected but distant, Red = close/contact
-        FColor Color = FColor::Green;
-        if (bHit)
-        {
-            const float mappedDist = FMath::Clamp((Hit.Distance - DroneRadius) / FMath::Max(0.1f, Range - DroneRadius), 0.0f, 1.0f);
-            const float Density = FMath::Pow(1.0f - mappedDist, 3.0f);
-            Color = (Density > 0.5f) ? FColor::Red : FColor::Yellow;
-        }
-
-        // LifeTime=-1 draws for exactly one frame (overwritten next tick)
-        DrawDebugLine(World, Origin, End, Color, false, -1.f, 0, 1.5f);
-
-        if (bHit)
-        {
-            DrawDebugSphere(World, Hit.ImpactPoint, 8.f, 6, FColor::Red, false, -1.f, 0, 1.f);
-        }
-    }
+		DrawDebugLine(World, Origin, End, Color, false, -1.f, 0, 1.5f);
+		if (bHit)
+		{
+			DrawDebugSphere(World, Hit.ImpactPoint, 8.f, 6, FColor::Red, false, -1.f, 0, 1.f);
+		}
+	}
 }

@@ -3,21 +3,102 @@
 #include "Perception/AISenseConfig_Sight.h"
 #include "Perception/AISense_Sight.h"
 #include "BehaviorTree/BlackboardComponent.h"
+#include "BehaviorTree/BlackboardData.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Object.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Bool.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Vector.h"
+#include "BehaviorTree/Blackboard/BlackboardKeyType_Float.h"
+#include "BrainComponent.h"
 #include "DrawDebugHelpers.h"
 #include "GameFramework/Pawn.h"
-#include "GameFramework/PlayerController.h"
-#include "UObject/UObjectGlobals.h"
+#include "Kismet/GameplayStatics.h"
 #include "DronePawn.h"
+#include "DroneMovementComponent.h"
 #include "DroneWeaponComponent.h"
+#include "MyProject/AI/Learning/DroneGameplayManager.h"
 
 ADroneAIController::ADroneAIController()
 {
-    PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.bCanEverTick = true;
 
-    DronePerceptionComp = CreateDefaultSubobject<UAIPerceptionComponent>(TEXT("DronePerceptionComp"));
-    SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("DroneSightConfig"));
-    SetPerceptionComponent(*DronePerceptionComp);
-    EnsurePerceptionConfigured();
+	DronePerceptionComp = CreateDefaultSubobject<UAIPerceptionComponent>(TEXT("DronePerceptionComp"));
+	SightConfig = CreateDefaultSubobject<UAISenseConfig_Sight>(TEXT("DroneSightConfig"));
+	SetPerceptionComponent(*DronePerceptionComp);
+	EnsurePerceptionConfigured();
+}
+
+void ADroneAIController::BindPerceptionDelegateIdempotent()
+{
+	if (DronePerceptionComp)
+	{
+		DronePerceptionComp->OnTargetPerceptionUpdated.RemoveDynamic(this, &ADroneAIController::OnTargetPerceptionUpdated);
+		DronePerceptionComp->OnTargetPerceptionUpdated.AddDynamic(this, &ADroneAIController::OnTargetPerceptionUpdated);
+	}
+}
+
+void ADroneAIController::ResetPerceptionAndBlackboardState()
+{
+	ActiveTarget = nullptr;
+	bCurrentlySeesTarget = false;
+	bLostSightTimerRunning = false;
+	TimeSinceLostVision = 0.f;
+	LastSeenTargetLocation = FVector::ZeroVector;
+	LastSeenTargetVelocity = FVector::ZeroVector;
+	LastSeenTimestamp = -1.f;
+	bLoggedMissingGameplayManager = false;
+
+	if (UBlackboardComponent* BB = GetBlackboardComponent())
+	{
+		BB->ClearValue(TargetActorKeyName);
+		BB->SetValueAsBool(CanSeeTargetKeyName, false);
+		BB->SetValueAsBool(TEXT("CanSeeTarget"), false);
+		BB->SetValueAsBool(TEXT("bHasLineOfSight"), false);
+		BB->SetValueAsFloat(LostTargetElapsedSecondsKeyName, 0.f);
+		BB->SetValueAsFloat(TargetActorDistanceKeyName, 0.f);
+		BB->ClearValue(LastKnownLocationKeyName);
+		BB->ClearValue(PredictedInvestigateLocationKeyName);
+		BB->ClearValue(MoveTargetLocationKeyName);
+		BB->SetValueAsFloat(MoveTargetDistanceToTargetKeyName, 0.f);
+	}
+}
+
+bool ADroneAIController::ValidateBlackboardContract(const UBlackboardData* BBAsset) const
+{
+	if (!BBAsset)
+	{
+		return false;
+	}
+
+	auto CheckKey = [BBAsset, this](FName KeyName, TSubclassOf<UBlackboardKeyType> ExpectedClass, const TCHAR* TypeLabel) -> bool
+	{
+		const FBlackboard::FKey KeyId = BBAsset->GetKeyID(KeyName);
+		if (KeyId == FBlackboard::InvalidKey)
+		{
+			UE_LOG(LogTemp, Error, TEXT("[DroneAI:%s] Blackboard '%s' missing required key '%s' (%s)."),
+				*GetName(), *BBAsset->GetName(), *KeyName.ToString(), TypeLabel);
+			return false;
+		}
+		TSubclassOf<UBlackboardKeyType> ActualClass = BBAsset->GetKeyType(KeyId);
+		if (ExpectedClass && (!ActualClass || !ActualClass->IsChildOf(ExpectedClass)))
+		{
+			UE_LOG(LogTemp, Error, TEXT("[DroneAI:%s] Blackboard key '%s' type mismatch (expected %s)."),
+				*GetName(), *KeyName.ToString(), TypeLabel);
+			return false;
+		}
+		return true;
+	};
+
+	bool bAllValid = true;
+	bAllValid &= CheckKey(TargetActorKeyName, UBlackboardKeyType_Object::StaticClass(), TEXT("Object/Actor"));
+	bAllValid &= CheckKey(WeaponReadyKeyName, UBlackboardKeyType_Bool::StaticClass(), TEXT("Bool"));
+	bAllValid &= CheckKey(CanSeeTargetKeyName, UBlackboardKeyType_Bool::StaticClass(), TEXT("Bool"));
+	bAllValid &= CheckKey(LastKnownLocationKeyName, UBlackboardKeyType_Vector::StaticClass(), TEXT("Vector"));
+	bAllValid &= CheckKey(PredictedInvestigateLocationKeyName, UBlackboardKeyType_Vector::StaticClass(), TEXT("Vector"));
+	bAllValid &= CheckKey(LostTargetElapsedSecondsKeyName, UBlackboardKeyType_Float::StaticClass(), TEXT("Float"));
+	bAllValid &= CheckKey(TargetActorDistanceKeyName, UBlackboardKeyType_Float::StaticClass(), TEXT("Float"));
+	bAllValid &= CheckKey(MoveTargetLocationKeyName, UBlackboardKeyType_Vector::StaticClass(), TEXT("Vector"));
+	bAllValid &= CheckKey(MoveTargetDistanceToTargetKeyName, UBlackboardKeyType_Float::StaticClass(), TEXT("Float"));
+	return bAllValid;
 }
 
 void ADroneAIController::BeginPlay()
@@ -25,29 +106,74 @@ void ADroneAIController::BeginPlay()
 	Super::BeginPlay();
 
 	EnsurePerceptionConfigured();
-
-	if (DronePerceptionComp)
+	BindPerceptionDelegateIdempotent();
+	ResetPerceptionAndBlackboardState();
+	if (const UBlackboardComponent* BB = GetBlackboardComponent())
 	{
-		DronePerceptionComp->OnTargetPerceptionUpdated.AddDynamic(this, &ADroneAIController::OnTargetPerceptionUpdated);
+		bBlackboardContractValid = ValidateBlackboardContract(BB->GetBlackboardAsset());
 	}
+}
+
+void ADroneAIController::OnPossess(APawn* InPawn)
+{
+	Super::OnPossess(InPawn);
+
+	EnsurePerceptionConfigured();
+	BindPerceptionDelegateIdempotent();
+	ResetPerceptionAndBlackboardState();
+	if (const UBlackboardComponent* BB = GetBlackboardComponent())
+	{
+		bBlackboardContractValid = ValidateBlackboardContract(BB->GetBlackboardAsset());
+	}
+}
+
+void ADroneAIController::OnUnPossess()
+{
+	ResetPerceptionAndBlackboardState();
+	Super::OnUnPossess();
+}
+
+bool ADroneAIController::InitializeBlackboard(UBlackboardComponent& BlackboardComp, UBlackboardData& BlackboardAsset)
+{
+	const bool bOk = Super::InitializeBlackboard(BlackboardComp, BlackboardAsset);
+	if (bOk)
+	{
+		bBlackboardContractValid = ValidateBlackboardContract(&BlackboardAsset);
+		ResetPerceptionAndBlackboardState();
+	}
+	return bOk;
+}
+
+void ADroneAIController::ClearInvalidTarget()
+{
+	ActiveTarget = nullptr;
+	bCurrentlySeesTarget = false;
+	bLostSightTimerRunning = false;
+	TimeSinceLostVision = LostTargetPatrolTimeoutSeconds;
 
 	if (UBlackboardComponent* BB = GetBlackboardComponent())
 	{
-		BB->SetValueAsFloat(LostTargetElapsedSecondsKeyName, 0.f);
+		BB->ClearValue(TargetActorKeyName);
+		BB->SetValueAsBool(CanSeeTargetKeyName, false);
+		BB->SetValueAsBool(TEXT("CanSeeTarget"), false);
+		BB->SetValueAsBool(TEXT("bHasLineOfSight"), false);
+		BB->SetValueAsFloat(LostTargetElapsedSecondsKeyName, TimeSinceLostVision);
+		BB->SetValueAsFloat(TargetActorDistanceKeyName, 0.f);
 	}
-	bLostSightTimerRunning = false;
-	TimeSinceLostVision = 0.f;
 }
 
 void ADroneAIController::OnTargetPerceptionUpdated(AActor* Actor, FAIStimulus Stimulus)
 {
-	if (!Actor || !GetBlackboardComponent()) return;
+	if (!Actor || !IsValid(Actor) || !GetBlackboardComponent())
+	{
+		return;
+	}
 
-	// Only process sight stimuli
-	if (Stimulus.Type != UAISense::GetSenseID<UAISense_Sight>()) return;
+	if (Stimulus.Type != UAISense::GetSenseID<UAISense_Sight>())
+	{
+		return;
+	}
 
-	// Accept actors with the required tag OR the actual player pawn.
-	// This avoids false negatives when the player actor is not manually tagged.
 	if (!IsValidDetectionTarget(Actor))
 	{
 		return;
@@ -62,18 +188,14 @@ void ADroneAIController::OnTargetPerceptionUpdated(AActor* Actor, FAIStimulus St
 		CacheTargetKinematics(Actor);
 		WritePerceptionToBlackboard(Actor, true, Actor->GetActorLocation());
 	}
-	else
+	else if (ActiveTarget == Actor)
 	{
-		// Sight was lost
-		if (ActiveTarget == Actor)
-		{
-			bCurrentlySeesTarget = false;
-			TimeSinceLostVision = 0.f;
-			bLostSightTimerRunning = true;
-			const bool bHasValidLastSeen = LastSeenTimestamp >= 0.f;
-			const FVector KnownLocation = bHasValidLastSeen ? LastSeenTargetLocation : Stimulus.StimulusLocation;
-			WritePerceptionToBlackboard(Actor, false, KnownLocation);
-		}
+		bCurrentlySeesTarget = false;
+		TimeSinceLostVision = 0.f;
+		bLostSightTimerRunning = true;
+		const bool bHasValidLastSeen = LastSeenTimestamp >= 0.f;
+		const FVector KnownLocation = bHasValidLastSeen ? LastSeenTargetLocation : Stimulus.StimulusLocation;
+		WritePerceptionToBlackboard(Actor, false, KnownLocation);
 	}
 }
 
@@ -81,7 +203,6 @@ void ADroneAIController::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 	APawn* ControlledPawn = GetPawn();
-	// Keep config alive even if a BP instance reset the pointer.
 	if (!SightConfig || !DronePerceptionComp)
 	{
 		EnsurePerceptionConfigured();
@@ -92,31 +213,56 @@ void ADroneAIController::Tick(float DeltaTime)
 		return;
 	}
 
-	if (ControlledPawn)
+	// Guard against targets destroyed mid-chase or mid-investigate.
+	if (ActiveTarget && (!IsValid(ActiveTarget) || ActiveTarget->IsActorBeingDestroyed()))
 	{
-		// Force the controller rotation to match the drone mesh's facing
-		SetControlRotation(ControlledPawn->GetActorRotation());
+		ClearInvalidTarget();
+	}
 
-		if (ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn))
+	SetControlRotation(ControlledPawn->GetActorRotation());
+
+	if (ADronePawn* Drone = Cast<ADronePawn>(ControlledPawn))
+	{
+		if (UDroneWeaponComponent* Weapon = Drone->GetWeaponComponent())
 		{
-			if (UDroneWeaponComponent* Weapon = Drone->GetWeaponComponent())
+			if (UBlackboardComponent* BB = GetBlackboardComponent())
 			{
-				if (UBlackboardComponent* BB = GetBlackboardComponent())
-				{
-					BB->SetValueAsBool(WeaponReadyKeyName, !Weapon->IsCoolingDown());
-				}
+				BB->SetValueAsBool(WeaponReadyKeyName, !Weapon->IsCoolingDown());
 			}
 		}
 
-		if (UBlackboardComponent* BB = GetBlackboardComponent())
+		// Two-layer control diagnostic: if BT is actively commanding a drone while no GameplayManager is driving inference, warn loudly.
+		const UBrainComponent* Brain = GetBrainComponent();
+		const bool bBrainActive = Brain && Brain->IsRunning() && !Brain->IsPaused();
+		if (bBrainActive && Drone->HasCommanderTarget())
 		{
-			FVector MoveTarget = BB->GetValueAsVector(MoveTargetLocationKeyName);
-			AActor* TargetActor = Cast<AActor>(BB->GetValueAsObject(TargetActorKeyName));
-			if (!MoveTarget.IsNearlyZero() && TargetActor)
+			ADroneGameplayManager* GManager = Drone->RegisteredGameplayManager
+				? Drone->RegisteredGameplayManager
+				: Cast<ADroneGameplayManager>(UGameplayStatics::GetActorOfClass(GetWorld(), ADroneGameplayManager::StaticClass()));
+			const bool bInferenceHealthy = GManager && GManager->IsPolicyReady() && GManager->IsDroneRegistered(Drone);
+			if (!bInferenceHealthy && !bLoggedMissingGameplayManager)
 			{
-				float Distance = FVector::Dist(TargetActor->GetActorLocation(), MoveTarget);
-				BB->SetValueAsFloat(MoveTargetDistanceToTargetKeyName, Distance);
+				bLoggedMissingGameplayManager = true;
+				const FDronePilotDiagnosticReport Report = BuildPilotDiagnosticReport();
+				UE_LOG(LogTemp, Error, TEXT("[DroneTwoLayerControl] BT is active on '%s' but learned pilot inference is NOT running! %s"),
+					*Drone->GetName(), *Report.Summary);
 			}
+		}
+	}
+
+	if (UBlackboardComponent* BB = GetBlackboardComponent())
+	{
+		const FVector MoveTarget = BB->GetValueAsVector(MoveTargetLocationKeyName);
+		AActor* TargetActor = Cast<AActor>(BB->GetValueAsObject(TargetActorKeyName));
+		if (TargetActor && (!IsValid(TargetActor) || TargetActor->IsActorBeingDestroyed()))
+		{
+			BB->ClearValue(TargetActorKeyName);
+			TargetActor = nullptr;
+		}
+		if (!MoveTarget.IsNearlyZero() && TargetActor)
+		{
+			const float Distance = FVector::Dist(TargetActor->GetActorLocation(), MoveTarget);
+			BB->SetValueAsFloat(MoveTargetDistanceToTargetKeyName, Distance);
 		}
 	}
 
@@ -144,37 +290,29 @@ void ADroneAIController::Tick(float DeltaTime)
 		GetBlackboardComponent()->SetValueAsVector(
 			PredictedInvestigateLocationKeyName,
 			ComputePredictedInvestigateLocation(LastKnownLocation));
-			
-		float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), LastKnownLocation);
+
+		const float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), LastKnownLocation);
 		GetBlackboardComponent()->SetValueAsFloat(TargetActorDistanceKeyName, Distance);
 	}
 	else if (bLostSightTimerRunning && !bCurrentlySeesTarget && GetBlackboardComponent())
 	{
-		// Timer keeps climbing after TargetActor is cleared only after timeout; until then ActiveTarget may still be set.
 		TimeSinceLostVision += DeltaTime;
 		GetBlackboardComponent()->SetValueAsFloat(LostTargetElapsedSecondsKeyName, TimeSinceLostVision);
-		
+
 		if (TimeSinceLostVision < LostTargetPatrolTimeoutSeconds)
 		{
-			float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), LastSeenTargetLocation);
+			const float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), LastSeenTargetLocation);
 			GetBlackboardComponent()->SetValueAsFloat(TargetActorDistanceKeyName, Distance);
 		}
 
 		if (TimeSinceLostVision >= LostTargetPatrolTimeoutSeconds)
 		{
-			ActiveTarget = nullptr;
-			bLostSightTimerRunning = false;
-			TimeSinceLostVision = LostTargetPatrolTimeoutSeconds;
-			GetBlackboardComponent()->ClearValue(TargetActorKeyName);
-			GetBlackboardComponent()->SetValueAsBool(CanSeeTargetKeyName, false);
-			GetBlackboardComponent()->SetValueAsFloat(LostTargetElapsedSecondsKeyName, TimeSinceLostVision);
+			ClearInvalidTarget();
 		}
 	}
 	else if (!ActiveTarget && !bCurrentlySeesTarget && GetBlackboardComponent()
 		&& TimeSinceLostVision >= LostTargetPatrolTimeoutSeconds - KINDA_SMALL_NUMBER)
 	{
-		// Patrol phase after timeout: keep advancing time so the blackboard key updates every tick
-		// (BT decorators/observers that watch for changes were stuck while the value held at exactly 15).
 		TimeSinceLostVision += DeltaTime;
 		GetBlackboardComponent()->SetValueAsFloat(LostTargetElapsedSecondsKeyName, TimeSinceLostVision);
 	}
@@ -185,24 +323,9 @@ void ADroneAIController::Tick(float DeltaTime)
 		const FVector Forward = ControlledPawn->GetActorForwardVector();
 		const float Range = SightConfig->SightRadius;
 		const float HalfAngleRadians = FMath::DegreesToRadians(SightConfig->PeripheralVisionAngleDegrees);
-		
-		FColor ConeColor = bCurrentlySeesTarget ? FColor::Red : FColor::Green;
+		const FColor ConeColor = bCurrentlySeesTarget ? FColor::Red : FColor::Green;
 
-		// Use a persistent line life and thickness to ensure visibility
-		DrawDebugCone(
-			GetWorld(),
-			Origin,
-			Forward,
-			Range,
-			HalfAngleRadians,
-			HalfAngleRadians,
-			12, // Fewer segments for better performance
-			ConeColor,
-			false,
-			0.12f,
-			0,
-			2.0f // Increased thickness
-		);
+		DrawDebugCone(GetWorld(), Origin, Forward, Range, HalfAngleRadians, HalfAngleRadians, 12, ConeColor, false, 0.12f, 0, 2.0f);
 	}
 
 	if (bDrawLastSeenDebug && ControlledPawn && LastSeenTimestamp >= 0.f)
@@ -214,26 +337,76 @@ void ADroneAIController::Tick(float DeltaTime)
 	}
 }
 
+FDronePilotDiagnosticReport ADroneAIController::BuildPilotDiagnosticReport() const
+{
+	FDronePilotDiagnosticReport R;
+	const ADronePawn* Drone = Cast<ADronePawn>(GetPawn());
+	R.bControllerPossessesPawn = (Drone != nullptr);
+
+	const UBrainComponent* Brain = GetBrainComponent();
+	R.bBrainRunning = Brain && Brain->IsRunning() && !Brain->IsPaused();
+
+	const UBlackboardComponent* BB = GetBlackboardComponent();
+	R.bBlackboardValid = (BB != nullptr);
+	R.bBlackboardKeysValid = bBlackboardContractValid;
+
+	ADroneGameplayManager* GManager = nullptr;
+	if (Drone && Drone->RegisteredGameplayManager)
+	{
+		GManager = Drone->RegisteredGameplayManager;
+	}
+	else if (GetWorld())
+	{
+		GManager = Cast<ADroneGameplayManager>(UGameplayStatics::GetActorOfClass(GetWorld(), ADroneGameplayManager::StaticClass()));
+	}
+
+	R.bGameplayManagerPresent = (GManager != nullptr);
+	R.bPolicyReady = GManager && GManager->IsPolicyReady();
+	R.bDroneRegisteredForInference = GManager && Drone && GManager->IsDroneRegistered(Drone);
+	R.bThrusterLayoutValid = Drone && Drone->MovementComp && Drone->MovementComp->HasValidFourSlotLayout();
+
+	const double NowSec = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0;
+	if (Drone && Drone->GetLastInferenceTimestampSec() >= 0.0)
+	{
+		R.LastInferenceAgeSec = NowSec - Drone->GetLastInferenceTimestampSec();
+	}
+	if (Drone && Drone->MovementComp && Drone->MovementComp->GetLastForceApplicationTimestampSec() >= 0.0)
+	{
+		R.bMovementApplyingForces = (NowSec - Drone->MovementComp->GetLastForceApplicationTimestampSec()) < 0.25;
+	}
+
+	R.Summary = FString::Printf(
+		TEXT("Possessed=%s Brain=%s BB=%s BBKeys=%s GM=%s Policy=%s Reg=%s Slots=%s Forces=%s InfAge=%.2fs"),
+		R.bControllerPossessesPawn ? TEXT("OK") : TEXT("NO"),
+		R.bBrainRunning ? TEXT("RUN") : TEXT("STOP"),
+		R.bBlackboardValid ? TEXT("OK") : TEXT("NO"),
+		R.bBlackboardKeysValid ? TEXT("OK") : TEXT("ERR"),
+		R.bGameplayManagerPresent ? TEXT("YES") : TEXT("MISSING"),
+		R.bPolicyReady ? TEXT("READY") : TEXT("NOT_READY"),
+		R.bDroneRegisteredForInference ? TEXT("YES") : TEXT("NO"),
+		R.bThrusterLayoutValid ? TEXT("4/4") : TEXT("INVALID"),
+		R.bMovementApplyingForces ? TEXT("ACTIVE") : TEXT("IDLE"),
+		R.LastInferenceAgeSec);
+	return R;
+}
+
 bool ADroneAIController::IsValidDetectionTarget(const AActor* Actor) const
 {
-	if (!Actor)
+	if (!Actor || !IsValid(Actor) || Actor->IsActorBeingDestroyed())
 	{
 		return false;
 	}
 
-	// If no tag is requested, keep original behavior (all actors are eligible).
 	if (TargetRequiredTag.IsNone())
 	{
 		return true;
 	}
 
-	// Explicit tag wins first.
 	if (Actor->ActorHasTag(TargetRequiredTag))
 	{
 		return true;
 	}
 
-	// Fallback for common setup: player pawn without actor tags.
 	const APawn* CandidatePawn = Cast<APawn>(Actor);
 	return CandidatePawn && CandidatePawn->IsPlayerControlled();
 }
@@ -247,7 +420,6 @@ void ADroneAIController::EnsurePerceptionConfigured()
 
 	if (!SightConfig)
 	{
-		// Runtime fallback for BP instances where the config pointer became null.
 		SightConfig = NewObject<UAISenseConfig_Sight>(this, TEXT("DroneSightConfigRuntime"));
 	}
 
@@ -256,7 +428,6 @@ void ADroneAIController::EnsurePerceptionConfigured()
 		return;
 	}
 
-	// Apply expected defaults every time we configure.
 	SightConfig->SightRadius = 3000.f;
 	SightConfig->LoseSightRadius = 3500.f;
 	SightConfig->PeripheralVisionAngleDegrees = 60.f;
@@ -292,7 +463,6 @@ void ADroneAIController::WritePerceptionToBlackboard(AActor* SensedActor, bool b
 		ComputePredictedInvestigateLocation(KnownLocation));
 	BB->SetValueAsFloat(LostTargetElapsedSecondsKeyName, bCanSee ? 0.f : TimeSinceLostVision);
 
-	// Compatibility writes for behavior trees using alternate bool key naming.
 	BB->SetValueAsBool(TEXT("CanSeeTarget"), bCanSee);
 	BB->SetValueAsBool(TEXT("bHasLineOfSight"), bCanSee);
 }
@@ -311,7 +481,7 @@ void ADroneAIController::CacheTargetKinematics(AActor* Actor)
 
 FVector ADroneAIController::ComputePredictedInvestigateLocation(const FVector& FromLocation) const
 {
-	FVector Velocity = LastSeenTargetVelocity;
+	const FVector Velocity = LastSeenTargetVelocity;
 	if (Velocity.SizeSquared() <= KINDA_SMALL_NUMBER)
 	{
 		return FromLocation;
@@ -349,14 +519,13 @@ void ADroneAIController::ReportDamageSense(const FVector& ShotSourceLocation, AA
 	}
 
 	const APawn* ControlledPawn = GetPawn();
-	const bool bStillHasVisual = ActiveTarget && bCurrentlySeesTarget && HasLineOfSightToTarget(ControlledPawn, ActiveTarget);
+	const bool bStillHasVisual = ActiveTarget && IsValid(ActiveTarget) && bCurrentlySeesTarget && HasLineOfSightToTarget(ControlledPawn, ActiveTarget);
 	if (bStillHasVisual)
 	{
-		// Keep combat perception state intact, but refresh investigation memory anchor from damage source.
 		BB->SetValueAsVector(LastKnownLocationKeyName, ValidSource);
 		BB->SetValueAsVector(PredictedInvestigateLocationKeyName, ComputePredictedInvestigateLocation(ValidSource));
-		
-		float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), ActiveTarget->GetActorLocation());
+
+		const float Distance = FVector::Dist(ControlledPawn->GetActorLocation(), ActiveTarget->GetActorLocation());
 		BB->SetValueAsFloat(TargetActorDistanceKeyName, Distance);
 		return;
 	}
@@ -364,7 +533,7 @@ void ADroneAIController::ReportDamageSense(const FVector& ShotSourceLocation, AA
 	TimeSinceLostVision = 0.f;
 	bCurrentlySeesTarget = false;
 	bLostSightTimerRunning = true;
-	if (OptionalSourceActor)
+	if (OptionalSourceActor && IsValid(OptionalSourceActor))
 	{
 		ActiveTarget = OptionalSourceActor;
 	}
