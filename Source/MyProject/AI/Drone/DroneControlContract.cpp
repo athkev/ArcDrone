@@ -33,8 +33,8 @@ namespace DroneSchemaConstants
 	{
 		static const TArray<FString> Labels = {
 			TEXT("TargetDirLocal_X"), TEXT("TargetDirLocal_Y"), TEXT("TargetDirLocal_Z"),
-			TEXT("TargetProximity_0_1"),
-			TEXT("WorldZError_Norm"),
+			TEXT("TargetDistanceSoft_0_1"),
+			TEXT("WorldZErrorSoft_m1_1"),
 			TEXT("LocalGravity_X"), TEXT("LocalGravity_Y"), TEXT("LocalGravity_Z"),
 			TEXT("LocalVel_X_Norm"), TEXT("LocalVel_Y_Norm"), TEXT("LocalVel_Z_Norm"),
 			TEXT("WorldZVel_Norm"),
@@ -43,10 +43,11 @@ namespace DroneSchemaConstants
 			TEXT("CurrentThrottle_FL_0_1"), TEXT("CurrentThrottle_FR_0_1"), TEXT("CurrentThrottle_BL_0_1"), TEXT("CurrentThrottle_BR_0_1"),
 			TEXT("CurrentYawGimbal_FL_m1_1"), TEXT("CurrentYawGimbal_FR_m1_1"), TEXT("CurrentYawGimbal_BL_m1_1"), TEXT("CurrentYawGimbal_BR_m1_1"),
 			TEXT("CurrentPitchGimbal_FL_m1_1"), TEXT("CurrentPitchGimbal_FR_m1_1"), TEXT("CurrentPitchGimbal_BL_m1_1"), TEXT("CurrentPitchGimbal_BR_m1_1"),
-			TEXT("ClosestObstacleLocal_X"), TEXT("ClosestObstacleLocal_Y"), TEXT("ClosestObstacleLocal_Z"),
-			TEXT("DesiredHeadingLocal_X"), TEXT("DesiredHeadingLocal_Y"), TEXT("DesiredHeadingLocal_Z"),
+			TEXT("HeadingError_Sin"), TEXT("HeadingError_Cos"),
 			TEXT("HasLookAt_Flag"),
+			TEXT("DesiredHeadingRate_deg_s_100"),
 			TEXT("LocalAccel_X_Norm"), TEXT("LocalAccel_Y_Norm"), TEXT("LocalAccel_Z_Norm"),
+			TEXT("TargetVelLocal_X_Norm"), TEXT("TargetVelLocal_Y_Norm"), TEXT("TargetVelLocal_Z_Norm"),
 			TEXT("PrevAction_0"), TEXT("PrevAction_1"), TEXT("PrevAction_2"), TEXT("PrevAction_3"),
 			TEXT("PrevAction_4"), TEXT("PrevAction_5"), TEXT("PrevAction_6"), TEXT("PrevAction_7"),
 			TEXT("PrevAction_8"), TEXT("PrevAction_9"), TEXT("PrevAction_10"), TEXT("PrevAction_11"),
@@ -173,9 +174,114 @@ float FDroneControlContract::ComputeHoverTrimThrottle(
 	return FMath::Clamp(RawRatio, 0.05f, 0.95f);
 }
 
+bool FDroneControlContract::ComputeMomentBalancedHoverTrims(
+	const TArray<FVector>& ThrustDirsBody,
+	const TArray<FVector>& LeverArmsBodyCm,
+	const TArray<float>& MaxThrusts,
+	float RequiredLift,
+	TArray<float>& OutTrims)
+{
+	const int32 N = MaxThrusts.Num();
+	OutTrims.Init(0.f, N);
+	if (N == 0 || ThrustDirsBody.Num() != N || LeverArmsBodyCm.Num() != N || RequiredLift <= KINDA_SMALL_NUMBER)
+	{
+		return false;
+	}
+
+	// Characteristic arm length so force and torque rows have similar magnitude (conditioning only: the
+	// minimum-norm solution itself is invariant to row scaling because the torque targets are zero).
+	double ArmSum = 0.0;
+	int32 NumOperational = 0;
+	for (int32 i = 0; i < N; ++i)
+	{
+		if (MaxThrusts[i] > KINDA_SMALL_NUMBER)
+		{
+			ArmSum += LeverArmsBodyCm[i].Size();
+			++NumOperational;
+		}
+	}
+	if (NumOperational < 3)
+	{
+		return false; // Fewer than 3 thrusters cannot satisfy lift + 2 torque constraints.
+	}
+	const double ArmRef = FMath::Max(ArmSum / static_cast<double>(NumOperational), 1.0);
+
+	// B (3 x N): column i = wrench per unit throttle of slot i: [force Z, torque X, torque Y].
+	TArray<double> B0, B1, B2;
+	B0.Init(0.0, N);
+	B1.Init(0.0, N);
+	B2.Init(0.0, N);
+	for (int32 i = 0; i < N; ++i)
+	{
+		if (MaxThrusts[i] <= KINDA_SMALL_NUMBER)
+		{
+			continue;
+		}
+		const FVector Dir = ThrustDirsBody[i].GetSafeNormal();
+		const FVector TorquePerUnitForce = FVector::CrossProduct(LeverArmsBodyCm[i], Dir);
+		const double TMax = MaxThrusts[i];
+		B0[i] = Dir.Z * TMax;
+		B1[i] = (TorquePerUnitForce.X / ArmRef) * TMax;
+		B2[i] = (TorquePerUnitForce.Y / ArmRef) * TMax;
+	}
+
+	// M = B * B^T (3 x 3, symmetric).
+	auto Dot = [N](const TArray<double>& A, const TArray<double>& C)
+	{
+		double Sum = 0.0;
+		for (int32 i = 0; i < N; ++i) { Sum += A[i] * C[i]; }
+		return Sum;
+	};
+	const double M00 = Dot(B0, B0), M01 = Dot(B0, B1), M02 = Dot(B0, B2);
+	const double M11 = Dot(B1, B1), M12 = Dot(B1, B2), M22 = Dot(B2, B2);
+
+	const double Det = M00 * (M11 * M22 - M12 * M12)
+		- M01 * (M01 * M22 - M12 * M02)
+		+ M02 * (M01 * M12 - M11 * M02);
+	const double DetScale = FMath::Max(M00 * M11 * M22, 1e-12);
+	if (!FMath::IsFinite(Det) || FMath::Abs(Det) <= 1e-9 * DetScale)
+	{
+		return false; // Rank-deficient geometry (e.g. operational thrusters collinear through the COM).
+	}
+
+	// Solve M y = [RequiredLift, 0, 0]: y = RequiredLift * first column of M^-1 (cofactors / det).
+	const double InvDet = 1.0 / Det;
+	const double Y0 = (M11 * M22 - M12 * M12) * InvDet * RequiredLift;
+	const double Y1 = (M02 * M12 - M01 * M22) * InvDet * RequiredLift;
+	const double Y2 = (M01 * M12 - M02 * M11) * InvDet * RequiredLift;
+
+	bool bFeasible = true;
+	for (int32 i = 0; i < N; ++i)
+	{
+		if (MaxThrusts[i] <= KINDA_SMALL_NUMBER)
+		{
+			OutTrims[i] = 0.f;
+			continue;
+		}
+		const double U = B0[i] * Y0 + B1[i] * Y1 + B2[i] * Y2; // u = B^T y
+		if (!FMath::IsFinite(U) || U < -1e-4 || U > 0.98)
+		{
+			bFeasible = false;
+		}
+		OutTrims[i] = static_cast<float>(FMath::Clamp(U, 0.0, 1.0));
+	}
+	return bFeasible;
+}
+
 FDroneActionConversionResult FDroneControlContract::ConvertRawPolicyAction(
 	const TArray<float>& RawPolicyOutputs,
 	float HoverTrimThrottle,
+	bool bUseHoverTrimResidual,
+	float ResidualHalfRange)
+{
+	TArray<float> PerSlotTrims;
+	PerSlotTrims.Init(FMath::Clamp(HoverTrimThrottle, 0.05f, 0.95f), DroneSchemaConstants::NumThrusterSlots);
+	return ConvertRawPolicyAction(RawPolicyOutputs, PerSlotTrims, bUseHoverTrimResidual, ResidualHalfRange);
+}
+
+FDroneActionConversionResult FDroneControlContract::ConvertRawPolicyAction(
+	const TArray<float>& RawPolicyOutputs,
+	const TArray<float>& PerSlotHoverTrims,
 	bool bUseHoverTrimResidual,
 	float ResidualHalfRange)
 {
@@ -185,13 +291,24 @@ FDroneActionConversionResult FDroneControlContract::ConvertRawPolicyAction(
 	Result.Throttles.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
 	Result.Gimbals.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
 	Result.PitchGimbals.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+	Result.PerSlotHoverTrimsUsed.Init(0.5f, DroneSchemaConstants::NumThrusterSlots);
 	Result.bUsedHoverTrimResidual = bUseHoverTrimResidual;
-	Result.HoverTrimUsed = FMath::Clamp(HoverTrimThrottle, 0.05f, 0.95f);
 
-	const float SafeHalfRange = FMath::Max(ResidualHalfRange, FMath::Max(Result.HoverTrimUsed, 1.f - Result.HoverTrimUsed));
+	float TrimSum = 0.f;
+	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		const float InTrim = PerSlotHoverTrims.IsValidIndex(i) ? PerSlotHoverTrims[i] : 0.5f;
+		Result.PerSlotHoverTrimsUsed[i] = FMath::IsFinite(InTrim) ? FMath::Clamp(InTrim, 0.f, 0.95f) : 0.5f;
+		TrimSum += Result.PerSlotHoverTrimsUsed[i];
+	}
+	Result.HoverTrimUsed = TrimSum / static_cast<float>(DroneSchemaConstants::NumThrusterSlots);
 
 	for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
 	{
+		const float SlotTrim = Result.PerSlotHoverTrimsUsed[i];
+		// Per-slot half-range keeps raw [-1, 1] spanning the full [0, 1] throttle range around each slot's trim.
+		const float SafeHalfRange = FMath::Max(ResidualHalfRange, FMath::Max(SlotTrim, 1.f - SlotTrim));
+
 		const float RawThrottleIn = (i < RawPolicyOutputs.Num()) ? RawPolicyOutputs[i] : 0.f;
 		const bool bThrottleFinite = FMath::IsFinite(RawThrottleIn) && !FMath::IsNaN(RawThrottleIn);
 		if (!bThrottleFinite)
@@ -199,7 +316,7 @@ FDroneActionConversionResult FDroneControlContract::ConvertRawPolicyAction(
 			Result.NonFiniteCount++;
 		}
 
-		const float SafeRawThrottle = bThrottleFinite ? RawThrottleIn : (bUseHoverTrimResidual ? 0.f : Result.HoverTrimUsed);
+		const float SafeRawThrottle = bThrottleFinite ? RawThrottleIn : (bUseHoverTrimResidual ? 0.f : SlotTrim);
 		Result.RawActions[i] = SafeRawThrottle;
 
 		float AppliedThrottle = 0.f;
@@ -211,7 +328,7 @@ FDroneActionConversionResult FDroneControlContract::ConvertRawPolicyAction(
 			{
 				Result.ClampedCount++;
 			}
-			AppliedThrottle = FMath::Clamp(Result.HoverTrimUsed + BoundedResidual * SafeHalfRange, 0.f, 1.f);
+			AppliedThrottle = FMath::Clamp(SlotTrim + BoundedResidual * SafeHalfRange, 0.f, 1.f);
 			LogicalCommand = BoundedResidual;
 		}
 		else

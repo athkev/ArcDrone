@@ -93,6 +93,20 @@ bool FDroneCheckpointMetadataTest::RunTest(const FString& Parameters)
 		DroneSchemaConstants::GetActionLabels().Num(),
 		DroneSchemaConstants::NumActions);
 
+	// Schema v4 layout: indices must agree with the label table (guards silent obs/label desync).
+	{
+		const TArray<FString>& L = DroneSchemaConstants::GetObservationLabels();
+		TestEqual(TEXT("Last obs index is ObservationDim-1"), DroneSchemaConstants::ObsIdx_SpeedOverBudget, DroneSchemaConstants::ObservationDim - 1);
+		TestEqual(TEXT("TargetDistanceSoft label"), L[DroneSchemaConstants::ObsIdx_TargetDistanceSoft], FString(TEXT("TargetDistanceSoft_0_1")));
+		TestEqual(TEXT("HeadingError sin label"), L[DroneSchemaConstants::ObsIdx_HeadingErrorSinCos], FString(TEXT("HeadingError_Sin")));
+		TestEqual(TEXT("HasLookAt label"), L[DroneSchemaConstants::ObsIdx_HasLookAtFlag], FString(TEXT("HasLookAt_Flag")));
+		TestEqual(TEXT("DesiredHeadingRate label"), L[DroneSchemaConstants::ObsIdx_DesiredHeadingRate], FString(TEXT("DesiredHeadingRate_deg_s_100")));
+		TestEqual(TEXT("LocalAccel label"), L[DroneSchemaConstants::ObsIdx_LocalAcceleration], FString(TEXT("LocalAccel_X_Norm")));
+		TestEqual(TEXT("TargetVel label"), L[DroneSchemaConstants::ObsIdx_TargetVelocityLocal], FString(TEXT("TargetVelLocal_X_Norm")));
+		TestEqual(TEXT("PrevAction label"), L[DroneSchemaConstants::ObsIdx_PreviousAction], FString(TEXT("PrevAction_0")));
+		TestEqual(TEXT("SpeedLimit label"), L[DroneSchemaConstants::ObsIdx_NormalizedSpeedLimit], FString(TEXT("NormalizedSpeedLimit_0_1")));
+	}
+
 	const FString TempDir = FPaths::ProjectIntermediateDir() / TEXT("ArcDroneTestCheckpoint");
 	FDroneCheckpointMetadata Expected = DroneLearningPolicyInit::BuildExpectedMetadata(nullptr, nullptr, TEXT("Phase1"));
 	TestTrue(TEXT("Write schema_metadata.json"), DroneLearningPolicyInit::WriteCheckpointMetadata(TempDir, Expected));
@@ -213,6 +227,143 @@ bool FDroneGimbalPivotAndCenterTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Pitch gimbal tilts thrust vector along +/-X"),
 		FMath::Abs(Pitch15Dir.X) > 0.20f && Pitch15Dir.Z > 0.90f);
 
+	return true;
+}
+
+namespace DroneMomentTrimTestUtils
+{
+	// Reference quad: 4 kg hull at the origin, 1 kg assemblies at (+-30, +-30, 0) cm, 6000 max thrust each, up-facing.
+	static const FVector SlotPositions[4] = {
+		FVector( 30.f, -30.f, 0.f), // FL
+		FVector( 30.f,  30.f, 0.f), // FR
+		FVector(-30.f, -30.f, 0.f), // BL
+		FVector(-30.f,  30.f, 0.f), // BR
+	};
+	static constexpr float HullMassKg = 4.f;
+	static constexpr float AssemblyMassKg = 1.f;
+	static constexpr float MaxThrust = 6000.f;
+	static constexpr float Gravity = 980.f;
+
+	/** Builds solver inputs with LostSlot (INDEX_NONE = intact) removed from mass and thrust. */
+	static void Build(int32 LostSlot, const FVector& ExtraCOMOffset, TArray<FVector>& OutDirs, TArray<FVector>& OutArms,
+		TArray<float>& OutMax, float& OutLift)
+	{
+		float TotalMass = HullMassKg;
+		FVector Weighted = FVector::ZeroVector;
+		for (int32 i = 0; i < 4; ++i)
+		{
+			if (i != LostSlot)
+			{
+				Weighted += SlotPositions[i] * AssemblyMassKg;
+				TotalMass += AssemblyMassKg;
+			}
+		}
+		const FVector COM = Weighted / TotalMass + ExtraCOMOffset;
+
+		OutDirs.Init(FVector::UpVector, 4);
+		OutArms.SetNum(4);
+		OutMax.SetNum(4);
+		for (int32 i = 0; i < 4; ++i)
+		{
+			OutArms[i] = SlotPositions[i] - COM;
+			OutMax[i] = (i == LostSlot) ? 0.f : MaxThrust;
+		}
+		OutLift = TotalMass * Gravity;
+	}
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FDroneMomentBalancedTrimTest,
+	"ArcDrone.ControlContract.MomentBalancedHoverTrim",
+	EAutomationTestFlags::EditorContext | EAutomationTestFlags::ProductFilter)
+
+bool FDroneMomentBalancedTrimTest::RunTest(const FString& Parameters)
+{
+	using namespace DroneMomentTrimTestUtils;
+	TArray<FVector> Dirs, Arms;
+	TArray<float> MaxThrusts, Trims;
+	float Lift = 0.f;
+
+	// Intact symmetric quad: minimum-norm solution is the uniform collective trim (7840 / 24000 = 0.3267).
+	Build(INDEX_NONE, FVector::ZeroVector, Dirs, Arms, MaxThrusts, Lift);
+	TestTrue(TEXT("Intact quad feasible"), FDroneControlContract::ComputeMomentBalancedHoverTrims(Dirs, Arms, MaxThrusts, Lift, Trims));
+	for (int32 i = 0; i < 4; ++i)
+	{
+		TestTrue(FString::Printf(TEXT("Intact trim[%d] uniform"), i), FMath::IsNearlyEqual(Trims[i], Lift / (4.f * MaxThrust), 0.002f));
+	}
+
+	// Each possible single loss: lift matches weight, zero roll/pitch torque, diagonal-opposite slot carries least.
+	const int32 DiagonalOpposite[4] = { 3, 2, 1, 0 };
+	for (int32 Lost = 0; Lost < 4; ++Lost)
+	{
+		Build(Lost, FVector::ZeroVector, Dirs, Arms, MaxThrusts, Lift);
+		const bool bFeasible = FDroneControlContract::ComputeMomentBalancedHoverTrims(Dirs, Arms, MaxThrusts, Lift, Trims);
+		TestTrue(FString::Printf(TEXT("Loss of slot %d feasible"), Lost), bFeasible);
+
+		FVector NetForce = FVector::ZeroVector;
+		FVector NetTorque = FVector::ZeroVector;
+		for (int32 i = 0; i < 4; ++i)
+		{
+			const FVector F = Dirs[i] * Trims[i] * MaxThrusts[i];
+			NetForce += F;
+			NetTorque += FVector::CrossProduct(Arms[i], F);
+		}
+		TestTrue(FString::Printf(TEXT("Loss %d: lost slot trim is 0"), Lost), FMath::IsNearlyZero(Trims[Lost]));
+		TestTrue(FString::Printf(TEXT("Loss %d: lift equals weight"), Lost), FMath::IsNearlyEqual(NetForce.Z, Lift, 1.f));
+		TestTrue(FString::Printf(TEXT("Loss %d: zero roll torque"), Lost), FMath::Abs(NetTorque.X) < 10.f);
+		TestTrue(FString::Printf(TEXT("Loss %d: zero pitch torque"), Lost), FMath::Abs(NetTorque.Y) < 10.f);
+
+		// Expected for this geometry: side slots 0.49, diagonal-opposite 0.163.
+		const int32 Opp = DiagonalOpposite[Lost];
+		TestTrue(FString::Printf(TEXT("Loss %d: opposite slot trim ~0.163"), Lost), FMath::IsNearlyEqual(Trims[Opp], 0.1633f, 0.005f));
+		for (int32 i = 0; i < 4; ++i)
+		{
+			if (i != Lost && i != Opp)
+			{
+				TestTrue(FString::Printf(TEXT("Loss %d: side slot %d trim ~0.49"), Lost, i), FMath::IsNearlyEqual(Trims[i], 0.49f, 0.005f));
+			}
+		}
+	}
+
+	// COM pushed toward the lost corner: the opposite slot would need negative thrust -> infeasible.
+	Build(0, FVector(10.f, -10.f, 0.f), Dirs, Arms, MaxThrusts, Lift);
+	TestFalse(TEXT("COM toward lost slot is torque-infeasible"),
+		FDroneControlContract::ComputeMomentBalancedHoverTrims(Dirs, Arms, MaxThrusts, Lift, Trims));
+
+	// Only two thrusters left: rank-deficient -> infeasible.
+	Build(0, FVector::ZeroVector, Dirs, Arms, MaxThrusts, Lift);
+	MaxThrusts[3] = 0.f;
+	TestFalse(TEXT("Two thrusters cannot balance"),
+		FDroneControlContract::ComputeMomentBalancedHoverTrims(Dirs, Arms, MaxThrusts, Lift, Trims));
+
+	// Per-slot residual conversion: raw 0 -> each slot's trim, +1 -> 1.0, -1 -> 0.0.
+	const TArray<float> SlotTrims = { 0.f, 0.49f, 0.49f, 0.1633f };
+	TArray<float> Raw;
+	Raw.Init(0.f, DroneSchemaConstants::NumActions);
+	const FDroneActionConversionResult Neutral = FDroneControlContract::ConvertRawPolicyAction(Raw, SlotTrims, true, 0.55f);
+	for (int32 i = 0; i < 4; ++i)
+	{
+		TestTrue(FString::Printf(TEXT("Neutral throttle[%d] equals slot trim"), i), FMath::IsNearlyEqual(Neutral.Throttles[i], SlotTrims[i], 0.001f));
+	}
+	for (int32 i = 0; i < 4; ++i) { Raw[i] = 1.f; }
+	const FDroneActionConversionResult Full = FDroneControlContract::ConvertRawPolicyAction(Raw, SlotTrims, true, 0.55f);
+	for (int32 i = 0; i < 4; ++i) { Raw[i] = -1.f; }
+	const FDroneActionConversionResult Off = FDroneControlContract::ConvertRawPolicyAction(Raw, SlotTrims, true, 0.55f);
+	for (int32 i = 1; i < 4; ++i)
+	{
+		TestTrue(FString::Printf(TEXT("Raw +1 slot %d reaches full throttle"), i), FMath::IsNearlyEqual(Full.Throttles[i], 1.f, 0.001f));
+		TestTrue(FString::Printf(TEXT("Raw -1 slot %d reaches zero throttle"), i), FMath::IsNearlyZero(Off.Throttles[i], 0.001f));
+	}
+
+	// Scalar overload stays identical to a uniform per-slot array.
+	const FDroneActionConversionResult Scalar = FDroneControlContract::ConvertRawPolicyAction(Raw, 0.3267f, true, 0.55f);
+	TArray<float> Uniform;
+	Uniform.Init(0.3267f, 4);
+	const FDroneActionConversionResult Array = FDroneControlContract::ConvertRawPolicyAction(Raw, Uniform, true, 0.55f);
+	for (int32 i = 0; i < 4; ++i)
+	{
+		TestTrue(FString::Printf(TEXT("Scalar == uniform array [%d]"), i), FMath::IsNearlyEqual(Scalar.Throttles[i], Array.Throttles[i], 1e-5f));
+	}
 	return true;
 }
 

@@ -3,7 +3,6 @@
 #include "MyProject/AI/Drone/DroneMovementComponent.h"
 #include "MyProject/AI/Drone/ThrusterComponent.h"
 #include "MyProject/AI/Drone/DroneThrusterAssembly.h"
-#include "MyProject/AI/Drone/DroneSensorComponent.h"
 #include "MyProject/AI/Drone/DroneAIController.h"
 #include "MyProject/AI/Drone/DroneConfig.h"
 #include "MyProject/AI/Drone/DroneHeadingObjective.h"
@@ -181,7 +180,7 @@ FDroneTelemetrySnapshot FDroneTelemetryBuilderAndExporter::CaptureSnapshot(
 		S.RewardTargetTerm = TrainState->LastTargetTerm;
 		S.RewardHoverTerm = TrainState->LastHoverTerm;
 		S.RewardSpinTerm = TrainState->LastSpinTerm;
-		S.RewardSensorTerm = TrainState->LastSensorTerm;
+		S.RewardFacingTerm = TrainState->LastFacingTerm;
 		S.LastTerminationReason = TrainState->LastCompletedEpisodeReason;
 		S.ActiveDisturbanceType = TrainState->ActiveDisturbanceType;
 		S.DisturbanceTimestampSec = TrainState->DisturbanceTimestampSec;
@@ -235,18 +234,6 @@ FDroneTelemetrySnapshot FDroneTelemetryBuilderAndExporter::CaptureSnapshot(
 	const FVector DesiredLookXY = DroneHeadingObjective::GetDesiredFacingDirectionXY(Drone, bHasLookAt, LookAtWorld, S.TargetWorldPosCm);
 	S.DesiredHeadingLocalDir = BodyTransform.InverseTransformVectorNoScale(DesiredLookXY);
 	S.DesiredHeadingErrorDeg = DroneHeadingObjective::GetHorizontalFacingErrorDegrees(Drone, DesiredLookXY);
-
-	// Sensors
-	if (const UDroneSensorComponent* Sensor = Drone->FindComponentByClass<UDroneSensorComponent>())
-	{
-		Sensor->GetRayTelemetrySamples(S.SensorRays);
-		FHitResult ClosestHit;
-		if (Sensor->GetClosestProximityHit(ClosestHit))
-		{
-			const FVector Toward = (ClosestHit.ImpactPoint - S.BodyWorldPosCm).GetSafeNormal();
-			S.ClosestObstacleLocalDir = BodyTransform.InverseTransformVectorNoScale(Toward);
-		}
-	}
 
 	// Fixed 4 Thruster Slots (always FL, FR, BL, BR — never reordered)
 	TArray<float> DesThrottles, DesYawGimbals, DesPitchGimbals;
@@ -312,6 +299,8 @@ FDroneTelemetrySnapshot FDroneTelemetryBuilderAndExporter::CaptureSnapshot(
 		Slot.ActualGimbalDeg = Thr->GetCurrentGimbalAngleDeg();
 		Slot.CommandedPitchGimbalAlpha = (i < DesPitchGimbals.Num()) ? DesPitchGimbals[i] : 0.f;
 		Slot.ActualPitchGimbalDeg = Thr->GetCurrentPitchGimbalAngleDeg();
+		Slot.MaxGimbalDeg = FMath::Max(Thr->MaxGimbalAngle, 0.1f);
+		Slot.MaxPitchGimbalDeg = FMath::Max(Thr->MaxPitchGimbalAngle, 0.1f);
 		Slot.MaxThrust = Thr->MaxThrust;
 		Slot.AppliedThrust = Thr->GetAppliedThrust(Slot.AppliedThrottle);
 		Slot.AppliedForceWorld = Drone->MovementComp ? Drone->MovementComp->GetSlotLastAppliedForceWorld(i) : FVector::ZeroVector;

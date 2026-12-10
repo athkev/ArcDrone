@@ -30,11 +30,10 @@ public:
 
 	void Construct(const FArguments& InArgs) {}
 
-	void UpdateData(const FDroneTelemetrySnapshot& InSnap, bool bInSideView, bool bInShowSensors, float InViewExtentCm)
+	void UpdateData(const FDroneTelemetrySnapshot& InSnap, bool bInSideView, float InViewExtentCm)
 	{
 		Snapshot = InSnap;
 		bSideView = bInSideView;
-		bShowSensors = bInShowSensors;
 		ViewHalfExtentCm = FMath::Max(InViewExtentCm, 100.f);
 	}
 
@@ -161,21 +160,6 @@ public:
 				TEXT("COM"), SmallFont, ESlateDrawEffect::None, FLinearColor::Yellow);
 		}
 
-		// Optional 16 sensor rays
-		if (bShowSensors)
-		{
-			for (const FDroneSensorRaySample& Ray : Snapshot.SensorRays)
-			{
-				const float DrawDist = FMath::Min(Ray.HitDistanceCm, ViewHalfExtentCm);
-				const FVector2D P0 = ProjectLocal(FVector::ZeroVector);
-				const FVector2D P1 = ProjectLocal(Ray.LocalDirection * DrawDist);
-				const FLinearColor RayCol = Ray.bHit
-					? FLinearColor::LerpUsingHSV(FLinearColor::Yellow, FLinearColor::Red, Ray.NormalizedDensity)
-					: FLinearColor(0.20f, 0.70f, 0.35f, 0.20f);
-				MakeLinePair(P0, P1, RayCol, Ray.bHit ? 1.5f : 1.0f);
-			}
-		}
-
 		// Target & Desired Heading arrows
 		{
 			const FVector2D OriginPx = ProjectLocal(FVector::ZeroVector);
@@ -291,7 +275,6 @@ public:
 private:
 	FDroneTelemetrySnapshot Snapshot;
 	bool bSideView = false;
-	bool bShowSensors = true;
 	float ViewHalfExtentCm = 280.f;
 };
 
@@ -489,7 +472,7 @@ private:
 TSharedRef<SWidget> UDroneSchematicWidget::RebuildWidget()
 {
 	SlateSchematic = SNew(SDroneSchematicLeaf);
-	SlateSchematic->UpdateData(CachedSnapshot, bSideView, bShowSensorRays, ViewHalfExtentCm);
+	SlateSchematic->UpdateData(CachedSnapshot, bSideView, ViewHalfExtentCm);
 	return SlateSchematic.ToSharedRef();
 }
 
@@ -504,7 +487,7 @@ void UDroneSchematicWidget::SetSnapshot(const FDroneTelemetrySnapshot& InSnapsho
 	CachedSnapshot = InSnapshot;
 	if (SlateSchematic.IsValid())
 	{
-		SlateSchematic->UpdateData(CachedSnapshot, bSideView, bShowSensorRays, ViewHalfExtentCm);
+		SlateSchematic->UpdateData(CachedSnapshot, bSideView, ViewHalfExtentCm);
 	}
 }
 
@@ -513,16 +496,7 @@ void UDroneSchematicWidget::SetSideView(bool bInSideView)
 	bSideView = bInSideView;
 	if (SlateSchematic.IsValid())
 	{
-		SlateSchematic->UpdateData(CachedSnapshot, bSideView, bShowSensorRays, ViewHalfExtentCm);
-	}
-}
-
-void UDroneSchematicWidget::SetShowSensorRays(bool bInShow)
-{
-	bShowSensorRays = bInShow;
-	if (SlateSchematic.IsValid())
-	{
-		SlateSchematic->UpdateData(CachedSnapshot, bSideView, bShowSensorRays, ViewHalfExtentCm);
+		SlateSchematic->UpdateData(CachedSnapshot, bSideView, ViewHalfExtentCm);
 	}
 }
 
@@ -531,7 +505,7 @@ void UDroneSchematicWidget::SetViewHalfExtentCm(float InExtentCm)
 	ViewHalfExtentCm = FMath::Max(InExtentCm, 100.f);
 	if (SlateSchematic.IsValid())
 	{
-		SlateSchematic->UpdateData(CachedSnapshot, bSideView, bShowSensorRays, ViewHalfExtentCm);
+		SlateSchematic->UpdateData(CachedSnapshot, bSideView, ViewHalfExtentCm);
 	}
 }
 

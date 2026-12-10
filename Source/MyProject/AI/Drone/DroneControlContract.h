@@ -55,17 +55,13 @@ struct MYPROJECT_API FDronePhysicsProfile
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|PhysicsProfile", meta = (ClampMin = "0.0"))
 	float AngularDamping = 0.1f;
 
-	/** Authoritative spherical clearance radius (cm) used for sensor normalization and BT nav sweeps. */
+	/** Authoritative spherical clearance radius (cm) used for BT nav sweeps. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|PhysicsProfile", meta = (ClampMin = "20.0"))
 	float CollisionEnvelopeRadiusCm = 200.f;
 
-	/** Authoritative half-extents (cm) in body-local space for schematic rendering and directional clearance. */
+	/** Authoritative half-extents (cm) in body-local space for schematic rendering and impact-punch placement. */
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|PhysicsProfile")
 	FVector CollisionEnvelopeExtentsCm = FVector(120.f, 120.f, 45.f);
-
-	/** When true, sensor normalization uses directional ellipsoid clearance derived from CollisionEnvelopeExtentsCm instead of scalar CollisionEnvelopeRadiusCm. */
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|PhysicsProfile")
-	bool bUseDirectionalSensorEnvelope = false;
 };
 
 /**
@@ -95,12 +91,17 @@ struct MYPROJECT_API FDroneActionConversionResult
 	int32 NonFiniteCount = 0;
 	int32 ClampedCount = 0;
 	bool bUsedHoverTrimResidual = true;
+	/** Mean of the per-slot trims actually used (equals the collective trim when all slots share it). */
 	float HoverTrimUsed = 0.5f;
+	/** Per-slot trims actually used, fixed slot order. */
+	TArray<float> PerSlotHoverTrimsUsed;
 };
 
 namespace DroneSchemaConstants
 {
-	static constexpr int32 ObservationSchemaVersion = 3;
+	// v4: removed obstacle-sensor obs, heading as signed sin/cos error, added heading rate + target velocity,
+	//     soft (non-saturating) distance encodings. Bumping the version makes v3 checkpoints refuse to load.
+	static constexpr int32 ObservationSchemaVersion = 4;
 	static constexpr int32 ActionSchemaVersion = 3;
 	static constexpr int32 NumThrusterSlots = 4;
 	static constexpr int32 NumActions = 12; // 4 Throttles + 4 YawGimbals + 4 PitchGimbals
@@ -108,10 +109,15 @@ namespace DroneSchemaConstants
 	static constexpr int32 ObservationDim = 55;
 	static constexpr float DefaultGravityCmS2 = 980.f;
 
-	// Observation offsets (55 floats total, Schema v3)
-	static constexpr int32 ObsIdx_TargetDirLocal = 0;        // 3 floats [0..2]
-	static constexpr int32 ObsIdx_TargetProximity = 3;       // 1 float  [3]
-	static constexpr int32 ObsIdx_WorldZError = 4;           // 1 float  [4]
+	/** Distance (cm) at which the soft distance observation D/(D+Scale) reads 0.5. */
+	static constexpr float ObsDistanceSoftScaleCm = 500.f;
+	/** Z error (cm) at which the soft Z error observation dz/(|dz|+Scale) reads +-0.5. */
+	static constexpr float ObsZErrorSoftScaleCm = 300.f;
+
+	// Observation offsets (55 floats total, Schema v4)
+	static constexpr int32 ObsIdx_TargetDirLocal = 0;        // 3 floats [0..2]   unit dir to target, body frame
+	static constexpr int32 ObsIdx_TargetDistanceSoft = 3;    // 1 float  [3]      D/(D+500cm), [0..1)
+	static constexpr int32 ObsIdx_WorldZError = 4;           // 1 float  [4]      dz/(|dz|+300cm), (-1..1)
 	static constexpr int32 ObsIdx_LocalGravity = 5;          // 3 floats [5..7]
 	static constexpr int32 ObsIdx_LocalVelocity = 8;         // 3 floats [8..10]
 	static constexpr int32 ObsIdx_WorldZVelocity = 11;       // 1 float  [11]
@@ -120,10 +126,11 @@ namespace DroneSchemaConstants
 	static constexpr int32 ObsIdx_CurrentThrottles = 19;     // 4 floats [19..22]
 	static constexpr int32 ObsIdx_CurrentGimbals = 23;       // 4 floats [23..26] (Yaw axis)
 	static constexpr int32 ObsIdx_CurrentPitchGimbals = 27;  // 4 floats [27..30] (Pitch axis)
-	static constexpr int32 ObsIdx_ClosestObstacleLocal = 31; // 3 floats [31..33]
-	static constexpr int32 ObsIdx_DesiredHeadingLocal = 34;  // 3 floats [34..36]
-	static constexpr int32 ObsIdx_HasLookAtFlag = 37;        // 1 float  [37]
-	static constexpr int32 ObsIdx_LocalAcceleration = 38;    // 3 floats [38..40]
+	static constexpr int32 ObsIdx_HeadingErrorSinCos = 31;   // 2 floats [31..32] sin/cos of signed yaw error (desired - forward)
+	static constexpr int32 ObsIdx_HasLookAtFlag = 33;        // 1 float  [33]
+	static constexpr int32 ObsIdx_DesiredHeadingRate = 34;   // 1 float  [34]     desired-heading yaw rate (deg/s / 100)
+	static constexpr int32 ObsIdx_LocalAcceleration = 35;    // 3 floats [35..37]
+	static constexpr int32 ObsIdx_TargetVelocityLocal = 38;  // 3 floats [38..40] target world velocity in body frame / MaxSpeed
 	static constexpr int32 ObsIdx_PreviousAction = 41;       // 12 floats [41..52]
 	static constexpr int32 ObsIdx_NormalizedSpeedLimit = 53; // 1 float  [53]
 	static constexpr int32 ObsIdx_SpeedOverBudget = 54;      // 1 float  [54]
@@ -153,12 +160,41 @@ public:
 		bool* bOutHoverFeasible = nullptr);
 
 	/**
+	 * Per-slot hover trims that produce the required lift with zero roll/pitch torque about the system COM (level
+	 * hover, neutral gimbals). Minimum-norm throttle solution of 3 constraints (body-Z force, body-X torque, body-Y
+	 * torque): exact for 3 operational thrusters, the most even distribution for 4.
+	 *
+	 * @param ThrustDirsBody   Unit thrust direction per slot in body space (neutral gimbal).
+	 * @param LeverArmsBodyCm  Thrust application point minus system COM per slot, body space (cm).
+	 * @param MaxThrusts       Effective max thrust per slot (UE force units); <= 0 marks a non-operational slot.
+	 * @param RequiredLift     System mass * gravity (UE force units).
+	 * @param OutTrims         Per-slot trims (0 for non-operational slots). Only meaningful when true is returned.
+	 * @return True when a balanced solution exists with every operational trim inside [0, 0.98].
+	 */
+	static bool ComputeMomentBalancedHoverTrims(
+		const TArray<FVector>& ThrustDirsBody,
+		const TArray<FVector>& LeverArmsBodyCm,
+		const TArray<float>& MaxThrusts,
+		float RequiredLift,
+		TArray<float>& OutTrims);
+
+	/**
 	 * Converts 8 raw policy outputs (Gaussian-sampled around 0 in Learning Agents) into
 	 * bounded logical commands and per-thruster throttle/gimbal arrays.
 	 */
 	static FDroneActionConversionResult ConvertRawPolicyAction(
 		const TArray<float>& RawPolicyOutputs,
 		float HoverTrimThrottle,
+		bool bUseHoverTrimResidual = true,
+		float ResidualHalfRange = 0.55f);
+
+	/**
+	 * Per-slot trim variant: in residual mode raw 0 maps to PerSlotHoverTrims[i] for each thruster, and the
+	 * residual half-range is resolved per slot so raw [-1, 1] always spans the full [0, 1] throttle range.
+	 */
+	static FDroneActionConversionResult ConvertRawPolicyAction(
+		const TArray<float>& RawPolicyOutputs,
+		const TArray<float>& PerSlotHoverTrims,
 		bool bUseHoverTrimResidual = true,
 		float ResidualHalfRange = 0.55f);
 

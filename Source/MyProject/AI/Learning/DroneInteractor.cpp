@@ -6,7 +6,6 @@
 #include "MyProject/AI/Drone/DronePawn.h"
 #include "MyProject/AI/Drone/DroneMovementComponent.h"
 #include "MyProject/AI/Drone/ThrusterComponent.h"
-#include "MyProject/AI/Drone/DroneSensorComponent.h"
 #include "MyProject/AI/Drone/DroneHeadingObjective.h"
 #include "Engine/World.h"
 
@@ -54,7 +53,7 @@ void UDroneInteractor::SpecifyAgentObservation_Implementation(
 	FLearningAgentsObservationSchemaElement& OutObservationSchemaElement,
 	ULearningAgentsObservationSchema* InObservationSchema)
 {
-	// Schema v3 (55 floats): 12 actions (4 throttle + 4 yaw gimbal + 4 pitch gimbal) with continuous thruster authority [0..1].
+	// Schema v4 (55 floats) — see DroneSchemaConstants::ObsIdx_* for the exact layout.
 	OutObservationSchemaElement = ULearningAgentsObservations::SpecifyContinuousObservation(
 		InObservationSchema,
 		DroneSchemaConstants::ObservationDim,
@@ -99,49 +98,66 @@ void UDroneInteractor::GatherAgentObservation_Implementation(
 		TargetLoc = Drone->GetCommanderTargetLocation();
 	}
 
-	const float MaxSpeedForObs = FMath::Max(EpisodeState ? EpisodeState->GetMaxAllowedSpeedForObs() : 2000.f, 100.f);
+	FVector LookAtWorld = FVector::ZeroVector;
+	bool bHasLookAt = false;
+	if (bUseTrainingNav)
+	{
+		bHasLookAt = bNavExplicitLookAt;
+		LookAtWorld = NavLookAtWorld;
+	}
+	else
+	{
+		bHasLookAt = Drone->GetCommanderLookAtTarget(LookAtWorld);
+	}
 
-	// 1.1 Target Direction in authoritative physics-body space [3 floats]
+	FVector TargetVelocityWorld = FVector::ZeroVector;
+	FVector LookAtVelocityWorld = FVector::ZeroVector;
+	if (EpisodeState)
+	{
+		EpisodeState->GetTargetVelocitiesForObs(AgentId, TargetVelocityWorld, LookAtVelocityWorld);
+	}
+
+	const float MaxSpeedForObs = FMath::Max(EpisodeState ? EpisodeState->GetMaxAllowedSpeedForObs() : 2000.f, 100.f);
+	const FVector PhysicsVelocity = PhysBody ? PhysBody->GetPhysicsLinearVelocity() : FVector::ZeroVector;
+
+	// 1. Target direction in physics-body space [3]
 	const FVector WorldDelta = TargetLoc - BodyLocation;
 	const float Distance = WorldDelta.Size();
-	const FVector Direction = (Distance > KINDA_SMALL_NUMBER) ? (WorldDelta / Distance) : FVector::ForwardVector;
+	const FVector Direction = (Distance > KINDA_SMALL_NUMBER) ? (WorldDelta / Distance) : FVector::ZeroVector;
 	const FVector LocalDir = BodyTransform.InverseTransformVectorNoScale(Direction);
 	Obs[Index++] = LocalDir.X;
 	Obs[Index++] = LocalDir.Y;
 	Obs[Index++] = LocalDir.Z;
 
-	// 1.2 Target Proximity [1 float]
-	const float MaxDist = FMath::Max(MaxSpeedForObs, 1000.f);
-	Obs[Index++] = 1.0f - FMath::Clamp(Distance / MaxDist, 0.0f, 1.0f);
+	// 2. Soft distance D/(D+S) [1] — never saturates, keeps resolution near the goal.
+	Obs[Index++] = Distance / (Distance + DroneSchemaConstants::ObsDistanceSoftScaleCm);
 
-	// 1.2b World Z Distance Error [1 float]
-	Obs[Index++] = FMath::Clamp(WorldDelta.Z / MaxDist, -1.0f, 1.0f);
+	// 3. Soft world Z error dz/(|dz|+S) [1]
+	Obs[Index++] = WorldDelta.Z / (FMath::Abs(WorldDelta.Z) + DroneSchemaConstants::ObsZErrorSoftScaleCm);
 
-	// 1.3 Gravity Vector in physics-body space [3 floats]
+	// 4. Gravity vector in physics-body space [3]
 	const FVector LocalGravity = BodyTransform.InverseTransformVectorNoScale(FVector::DownVector);
 	Obs[Index++] = LocalGravity.X;
 	Obs[Index++] = LocalGravity.Y;
 	Obs[Index++] = LocalGravity.Z;
 
-	const FVector PhysicsVelocity = PhysBody ? PhysBody->GetPhysicsLinearVelocity() : FVector::ZeroVector;
-
-	// 2. Local Velocity [3 floats]
+	// 5. Local velocity [3]
 	const FVector LocalVelocity = BodyTransform.InverseTransformVectorNoScale(PhysicsVelocity);
 	Obs[Index++] = LocalVelocity.X / MaxSpeedForObs;
 	Obs[Index++] = LocalVelocity.Y / MaxSpeedForObs;
 	Obs[Index++] = LocalVelocity.Z / MaxSpeedForObs;
 
-	// 2b. World Z Velocity [1 float]
+	// 6. World Z velocity [1]
 	Obs[Index++] = FMath::Clamp(PhysicsVelocity.Z / MaxSpeedForObs, -1.0f, 1.0f);
 
-	// 3. Local Angular Velocity XYZ (deg/s / 100) [3 floats — v2 includes yaw rate Z]
+	// 7. Local angular velocity (deg/s / 100) [3]
 	const FVector WorldAngVel = PhysBody ? PhysBody->GetPhysicsAngularVelocityInDegrees() : FVector::ZeroVector;
 	const FVector LocalAngVel = BodyTransform.InverseTransformVectorNoScale(WorldAngVel);
 	Obs[Index++] = LocalAngVel.X / 100.f;
 	Obs[Index++] = LocalAngVel.Y / 100.f;
 	Obs[Index++] = LocalAngVel.Z / 100.f;
 
-	// 4. Thruster operational/authority state in fixed movement slot order [4 floats: FL, FR, BL, BR]
+	// 8. Thruster operational/authority state, fixed slot order FL, FR, BL, BR [4]
 	TArray<float> ThrusterAuthorities;
 	if (Drone->MovementComp)
 	{
@@ -152,7 +168,7 @@ void UDroneInteractor::GatherAgentObservation_Implementation(
 		Obs[Index++] = (i < ThrusterAuthorities.Num()) ? ThrusterAuthorities[i] : 0.0f;
 	}
 
-	// 5. Current actuator state in fixed movement slot order [12 floats: 4 throttles + 4 yaw gimbals + 4 pitch gimbals]
+	// 9. Current (lagged) actuator state [12]: 4 throttles + 4 yaw gimbals + 4 pitch gimbals
 	TArray<float> CurrentThrottles;
 	TArray<float> CurrentYawGimbals;
 	TArray<float> CurrentPitchGimbals;
@@ -173,67 +189,40 @@ void UDroneInteractor::GatherAgentObservation_Implementation(
 		Obs[Index++] = (i < CurrentPitchGimbals.Num()) ? CurrentPitchGimbals[i] : 0.0f;
 	}
 
-	// 6. Closest obstacle from 16 sensor rays in physics-body space [3 floats]
-	FVector LocalClosestObstacle(1.f, 1.f, 1.f);
-	if (UDroneSensorComponent* Sensor = Drone->FindComponentByClass<UDroneSensorComponent>())
-	{
-		FHitResult ClosestHit;
-		if (Sensor->GetClosestProximityHit(ClosestHit))
-		{
-			FVector TowardWorld = ClosestHit.ImpactPoint - BodyLocation;
-			if (!TowardWorld.Normalize())
-			{
-				TowardWorld = (ClosestHit.TraceEnd - ClosestHit.TraceStart).GetSafeNormal();
-			}
-			FVector LocalUnit = BodyTransform.InverseTransformVectorNoScale(TowardWorld);
-			if (!LocalUnit.Normalize())
-			{
-				LocalUnit = TowardWorld;
-			}
-			LocalClosestObstacle.X = FMath::Clamp(LocalUnit.X, -1.0f, 1.0f);
-			LocalClosestObstacle.Y = FMath::Clamp(LocalUnit.Y, -1.0f, 1.0f);
-			LocalClosestObstacle.Z = FMath::Clamp(LocalUnit.Z, -1.0f, 1.0f);
-		}
-	}
-	Obs[Index++] = LocalClosestObstacle.X;
-	Obs[Index++] = LocalClosestObstacle.Y;
-	Obs[Index++] = LocalClosestObstacle.Z;
-
-	// 7. Desired horizontal heading in physics-body space [3 floats] + HasLookAt [1 float]
-	FVector LookAtWorld = FVector::ZeroVector;
-	bool bHasLookAt = false;
-	if (bUseTrainingNav)
-	{
-		bHasLookAt = bNavExplicitLookAt;
-		LookAtWorld = NavLookAtWorld;
-	}
-	else
-	{
-		bHasLookAt = Drone->GetCommanderLookAtTarget(LookAtWorld);
-	}
+	// 10. Heading error as sin/cos of the signed yaw error [2] + HasLookAt [1]
 	const FVector DesiredLookDir = DroneHeadingObjective::GetDesiredFacingDirectionXY(Drone, bHasLookAt, LookAtWorld, TargetLoc);
-	const FVector LocalDesiredHeading = BodyTransform.InverseTransformVectorNoScale(DesiredLookDir);
-	Obs[Index++] = FMath::Clamp(LocalDesiredHeading.X, -1.0f, 1.0f);
-	Obs[Index++] = FMath::Clamp(LocalDesiredHeading.Y, -1.0f, 1.0f);
-	Obs[Index++] = FMath::Clamp(LocalDesiredHeading.Z, -1.0f, 1.0f);
+	const float SignedYawErrRad = DroneHeadingObjective::GetSignedHorizontalFacingErrorRadians(Drone, DesiredLookDir);
+	Obs[Index++] = FMath::Sin(SignedYawErrRad);
+	Obs[Index++] = FMath::Cos(SignedYawErrRad);
 	Obs[Index++] = bHasLookAt ? 1.0f : 0.0f;
 
-	// 8. Local Acceleration in physics-body space [3 floats]
-	const FVector PrevVelocity = EpisodeState ? EpisodeState->GetPreviousVelocityForObs(AgentId) : FVector::ZeroVector;
+	// 11. Desired heading rate (deg/s / 100) [1] — feed-forward for tracking moving look-at / target bearings.
+	const float DesiredHeadingRateDeg = DroneHeadingObjective::GetDesiredHeadingRateDegPerSec(
+		Drone, PhysicsVelocity, bHasLookAt, LookAtWorld, LookAtVelocityWorld, TargetLoc, TargetVelocityWorld);
+	Obs[Index++] = FMath::Clamp(DesiredHeadingRateDeg / 100.f, -3.f, 3.f);
+
+	// 12. Local acceleration over the last decision interval [3]
+	const FVector PrevVelocity = EpisodeState ? EpisodeState->GetPreviousVelocityForObs(AgentId) : PhysicsVelocity;
 	const float ObsDeltaTime = FMath::Max(EpisodeState ? EpisodeState->GetObservationDeltaTimeForObs() : (1.0f / 20.0f), KINDA_SMALL_NUMBER);
 	const FVector LocalAcceleration = BodyTransform.InverseTransformVectorNoScale((PhysicsVelocity - PrevVelocity) / ObsDeltaTime);
 	Obs[Index++] = LocalAcceleration.X / (MaxSpeedForObs * 2.f);
 	Obs[Index++] = LocalAcceleration.Y / (MaxSpeedForObs * 2.f);
 	Obs[Index++] = LocalAcceleration.Z / (MaxSpeedForObs * 2.f);
 
-	// 9. Previous Action Feedback [12 floats] (stored logical commands in fixed slot order)
+	// 13. Target velocity in physics-body space [3] (relative velocity = this - local velocity)
+	const FVector LocalTargetVelocity = BodyTransform.InverseTransformVectorNoScale(TargetVelocityWorld);
+	Obs[Index++] = LocalTargetVelocity.X / MaxSpeedForObs;
+	Obs[Index++] = LocalTargetVelocity.Y / MaxSpeedForObs;
+	Obs[Index++] = LocalTargetVelocity.Z / MaxSpeedForObs;
+
+	// 14. Previous action feedback [12] (stored logical commands in fixed slot order)
 	const TArray<float> PrevAction = EpisodeState ? EpisodeState->GetPreviousActionForObs(AgentId) : TArray<float>();
 	for (int32 j = 0; j < DroneSchemaConstants::NumActions; ++j)
 	{
 		Obs[Index++] = (j < PrevAction.Num()) ? PrevAction[j] : 0.0f;
 	}
 
-	// 10. Speed Limit Command [2 floats]
+	// 15. Speed limit command [2]
 	{
 		const float CmdLimit = bUseTrainingNav ? NavEpisodeSpeedLimit : Drone->GetCommanderSpeedLimit();
 		const float NormalizedLimit = (CmdLimit > 0.f)
@@ -252,6 +241,24 @@ void UDroneInteractor::GatherAgentObservation_Implementation(
 	}
 
 	check(Index == DroneSchemaConstants::ObservationDim);
+
+	// Training-only sensor noise (robustness / sim-to-sim). Gameplay managers return 0.
+	const float NoiseScale = EpisodeState ? EpisodeState->GetObservationNoiseScaleForObs() : 0.f;
+	if (NoiseScale > 0.f)
+	{
+		auto AddNoise = [&Obs, NoiseScale](int32 Start, int32 Count, float Amplitude)
+		{
+			for (int32 k = Start; k < Start + Count; ++k)
+			{
+				Obs[k] += FMath::FRandRange(-Amplitude, Amplitude) * NoiseScale;
+			}
+		};
+		AddNoise(DroneSchemaConstants::ObsIdx_LocalGravity, 3, 0.01f);      // ~0.6 deg attitude noise
+		AddNoise(DroneSchemaConstants::ObsIdx_LocalVelocity, 3, 0.01f);     // ~1% of max speed
+		AddNoise(DroneSchemaConstants::ObsIdx_LocalAngVelXYZ, 3, 0.02f);    // ~2 deg/s
+		AddNoise(DroneSchemaConstants::ObsIdx_LocalAcceleration, 3, 0.02f);
+		AddNoise(DroneSchemaConstants::ObsIdx_TargetVelocityLocal, 3, 0.01f);
+	}
 
 	int32 StepNonFinite = 0;
 	int32 StepClamped = 0;
@@ -336,12 +343,15 @@ void UDroneInteractor::PerformAgentAction_Implementation(
 	const bool bUseResidual = EpisodeState ? EpisodeState->UseHoverTrimResidualActionsForControl() : true;
 	const float HalfRange = EpisodeState ? EpisodeState->GetResidualThrottleHalfRangeForControl() : 0.55f;
 
+	// Per-slot trims: equal to the collective trim while all thrusters are healthy; torque-balanced after a loss
+	// (when enabled) so a neutral residual action already holds level hover on the remaining thrusters.
 	bool bHoverFeasible = true;
-	const float HoverTrim = Drone->MovementComp->ComputeHoverTrimThrottle(&bHoverFeasible);
+	TArray<float> PerSlotHoverTrims;
+	Drone->MovementComp->ComputeHoverTrimThrottles(PerSlotHoverTrims, &bHoverFeasible);
 
 	const FDroneActionConversionResult Converted = FDroneControlContract::ConvertRawPolicyAction(
 		RawActions,
-		HoverTrim,
+		PerSlotHoverTrims,
 		bUseResidual,
 		HalfRange);
 

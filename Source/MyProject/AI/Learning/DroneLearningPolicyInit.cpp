@@ -3,6 +3,8 @@
 #include "LearningAgentsCritic.h"
 #include "LearningAgentsNeuralNetwork.h"
 #include "LearningNeuralNetwork.h"
+#include "LearningAgentsInteractor.h"
+#include "Hash/CityHash.h"
 #include "MyProject/AI/Drone/DroneConfig.h"
 #include "MyProject/AI/Drone/DronePawn.h"
 #include "MyProject/AI/Drone/DroneControlContract.h"
@@ -416,5 +418,74 @@ namespace DroneLearningPolicyInit
 		}
 		ULearningAgentsNeuralNetwork* P = Policy->GetPolicyNetworkAsset();
 		return P && P->NeuralNetworkData && !P->NeuralNetworkData->IsEmpty();
+	}
+
+	FLearningAgentsPolicySettings MakeDronePolicySettings()
+	{
+		FLearningAgentsPolicySettings Settings;
+		Settings.HiddenLayerNum = 3;     // engine default is 1 — too shallow for 12-actuator attitude + navigation control
+		Settings.HiddenLayerSize = 256;
+		Settings.MemoryCell = ELearningAgentsMemoryCell::LearningAgentsGRU; // recurrent: helps infer failures / target motion
+		Settings.MemoryStateSize = 64;
+		Settings.ActivationFunction = ELearningAgentsActivationFunction::ELU;
+		return Settings;
+	}
+
+	FLearningAgentsCriticSettings MakeDroneCriticSettings()
+	{
+		FLearningAgentsCriticSettings Settings;
+		Settings.HiddenLayerNum = 3;
+		Settings.HiddenLayerSize = 256;
+		Settings.ActivationFunction = ELearningAgentsActivationFunction::ELU;
+		return Settings;
+	}
+
+	namespace
+	{
+		int32 GetMemoryStateSize(const FLearningAgentsPolicySettings& PolicySettings)
+		{
+			return PolicySettings.MemoryCell == ELearningAgentsMemoryCell::NoMemoryCell ? 0 : PolicySettings.MemoryStateSize;
+		}
+	}
+
+	bool IsPolicyAssetCompatible(
+		const ULearningAgentsNeuralNetwork* PolicyAsset,
+		const ULearningAgentsInteractor* Interactor,
+		const FLearningAgentsPolicySettings& PolicySettings)
+	{
+		if (!PolicyAsset || !PolicyAsset->NeuralNetworkData || PolicyAsset->NeuralNetworkData->IsEmpty() || !Interactor)
+		{
+			return false;
+		}
+
+		// Mirrors ULearningAgentsPolicy::SetupPolicy (UE 5.7) policy compatibility hash.
+		const int32 MemoryStateSize = GetMemoryStateSize(PolicySettings);
+		const int32 ObservationEncodedVectorSize = Interactor->GetObservationEncodedVectorSize();
+		const int32 ActionEncodedVectorSize = Interactor->GetActionEncodedVectorSize();
+		const int32 PolicyHashData[3] = { MemoryStateSize, ObservationEncodedVectorSize, ActionEncodedVectorSize };
+		const int32 ExpectedHash = static_cast<int32>(CityHash32(reinterpret_cast<const char*>(PolicyHashData), 3 * sizeof(int32)));
+
+		return PolicyAsset->NeuralNetworkData->GetCompatibilityHash() == ExpectedHash
+			&& PolicyAsset->NeuralNetworkData->GetInputSize() == ObservationEncodedVectorSize + MemoryStateSize
+			&& PolicyAsset->NeuralNetworkData->GetOutputSize() == ActionEncodedVectorSize + MemoryStateSize;
+	}
+
+	bool IsCriticAssetCompatible(
+		const ULearningAgentsNeuralNetwork* CriticAsset,
+		const ULearningAgentsInteractor* Interactor,
+		const FLearningAgentsPolicySettings& PolicySettings)
+	{
+		if (!CriticAsset || !CriticAsset->NeuralNetworkData || CriticAsset->NeuralNetworkData->IsEmpty() || !Interactor)
+		{
+			return false;
+		}
+
+		// Mirrors ULearningAgentsCritic::SetupCritic (UE 5.7) critic compatibility hash.
+		const int32 MemoryStateSize = GetMemoryStateSize(PolicySettings);
+		const int32 ObservationEncodedVectorSize = Interactor->GetObservationEncodedVectorSize();
+		const int32 CriticHashData[2] = { MemoryStateSize, ObservationEncodedVectorSize };
+		const int32 ExpectedHash = static_cast<int32>(CityHash32(reinterpret_cast<const char*>(CriticHashData), 2 * sizeof(int32)));
+
+		return CriticAsset->NeuralNetworkData->GetCompatibilityHash() == ExpectedHash;
 	}
 }

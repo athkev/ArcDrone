@@ -96,6 +96,26 @@ public:
 	/** Presentation-only update of smoke VFX active state. */
 	void SetSmokeActive(bool bEnable);
 
+	/** Exhaust VFX, child of GimbalVisualPivot so it follows the gimbal. Auto-activate off. */
+	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "ThrusterAssembly")
+	UNiagaraComponent* ExhaustVfxComponent = nullptr;
+
+	/** Sets the exhaust asset and its transform relative to the gimbal pivot (null asset disables the exhaust). */
+	void ConfigureExhaustPresentation(UNiagaraSystem* ExhaustAsset, const FTransform& ExhaustRelativeToPivot);
+
+	/**
+	 * Presentation-only exhaust update. bEmit=false deactivates (particles fade out) unless bImmediate.
+	 * Throttle is written to the Niagara user float ParamName; LengthScale stretches the component's local Z.
+	 */
+	void SetExhaustState(bool bEmit, float Throttle, FName ParamName, float LengthScale, bool bImmediate = false);
+
+	/**
+	 * Authority: collision options for the assembly body. "No collision" keeps the body physics-simulated (so the
+	 * constraint, mass and inertia still act on the hull) but ignores every channel: no contacts and no traces/hits.
+	 * Re-applies the current collision state immediately.
+	 */
+	void SetCollisionOptions(bool bInNoCollisionWhileAttached, bool bInNoCollisionWhenDetached);
+
 	bool IsAssemblyDetached() const { return bAssemblyDetached; }
 	float GetAssemblyMassKg() const { return ConfiguredMassKg; }
 	UThrusterComponent* GetOwnerThruster() const { return OwnerThruster.Get(); }
@@ -108,8 +128,17 @@ protected:
 	void ApplyAttachedCollisionState();
 	void ApplyDetachedDebrisCollisionState();
 
+	/** Physics stays enabled (required for a simulated, constrained body) but every channel is ignored. */
+	void ApplyIgnoreAllCollisionState();
+
 	UPROPERTY(ReplicatedUsing = OnRep_AssemblyDetached)
 	bool bAssemblyDetached = false;
+
+	UPROPERTY(Replicated)
+	bool bNoCollisionWhileAttached = false;
+
+	UPROPERTY(Replicated)
+	bool bNoCollisionWhenDetached = false;
 
 	UPROPERTY(Replicated)
 	EDroneThrusterSlot SlotId = EDroneThrusterSlot::FrontLeft;
@@ -119,6 +148,10 @@ protected:
 
 	UPROPERTY(Transient)
 	TWeakObjectPtr<UPrimitiveComponent> ConstrainedHullBody;
+
+	/** Authored exhaust scale (from placement); throttle stretches its Z on top of this. */
+	FVector ExhaustBaseScale = FVector::OneVector;
+	bool bHasExhaustAsset = false;
 
 	float ConfiguredMassKg = 1.0f;
 	FVector ConfiguredExtentCm = FVector(12.f, 12.f, 8.f);

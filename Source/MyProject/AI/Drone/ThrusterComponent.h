@@ -42,6 +42,18 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
 	FVector AssemblyCollisionExtentCm = FVector(12.f, 12.f, 8.f);
 
+	/**
+	 * When true, the spawned Thruster Assembly body has no collision while attached: it ignores the world, the hull,
+	 * pawns and traces (projectiles / impact hits will then strike the hull instead of the thruster). The body still
+	 * simulates, so its mass and the fixed constraint keep acting on the drone. Applied on spawn and every reset.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly")
+	bool bAssemblyNoCollision = false;
+
+	/** When true, the assembly also has no collision after detaching (debris falls through the world). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|ThrusterAssembly", meta = (EditCondition = "bAssemblyNoCollision"))
+	bool bAssemblyNoCollisionWhenDetached = false;
+
 	// -------------------------------------------------------------------------
 	// Easy Pivot & Thruster-Center Force Origin Setup
 	// -------------------------------------------------------------------------
@@ -118,6 +130,66 @@ public:
 
 	UFUNCTION(BlueprintCallable, Category = "Drone|Thruster")
 	void SetThrusterVfx(UNiagaraComponent* InNiagaraComp);
+
+	// -------------------------------------------------------------------------
+	// Exhaust VFX (scales with throttle, emits opposite the thrust direction)
+	// -------------------------------------------------------------------------
+
+	/**
+	 * Exhaust Niagara system. Spawned on the thruster assembly under the gimbal pivot so it follows the gimbal.
+	 * Default orientation: the component's local +Z points along the exhaust (opposite the thrust, i.e. "down" at
+	 * hover), so author the emitter to fire along local +Z or adjust ExhaustRotationOffset. Leave empty to disable.
+	 * Ignored when ExhaustPlacementComponent provides an asset.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	UNiagaraSystem* ExhaustVfxAsset = nullptr;
+
+	/**
+	 * Optional Niagara component placed on the drone Blueprint as a placement/asset reference (like the smoke VFX):
+	 * its asset and transform relative to the gimbal pivot are copied to the assembly; the original is deactivated.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	UNiagaraComponent* ExhaustPlacementComponent = nullptr;
+
+	UFUNCTION(BlueprintCallable, Category = "Drone|VFX|Exhaust")
+	void SetThrusterExhaustVfx(UNiagaraComponent* InNiagaraComp);
+
+	/** Offset (cm, gimbal-pivot space) from the thrust center for the default exhaust placement. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	FVector ExhaustLocalOffset = FVector::ZeroVector;
+
+	/** Extra rotation applied on top of the default "local +Z = exhaust direction" orientation. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	FRotator ExhaustRotationOffset = FRotator::ZeroRotator;
+
+	/** Niagara user float set every tick to the smoothed throttle [0..1] (create "User.Throttle" in the system). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	FName ExhaustThrottleParameterName = TEXT("Throttle");
+
+	/** Below this smoothed throttle the exhaust stops emitting (existing particles fade out naturally). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float ExhaustMinThrottle = 0.03f;
+
+	/** Also stretch the exhaust component along its exhaust axis (local Z) with throttle. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust")
+	bool bScaleExhaustWithThrottle = true;
+
+	/** Local Z scale at ExhaustMinThrottle and at full throttle. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust", meta = (ClampMin = "0.0"))
+	float ExhaustLengthScaleMin = 0.3f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust", meta = (ClampMin = "0.0"))
+	float ExhaustLengthScaleMax = 1.0f;
+
+	/** Visual smoothing speed for the throttle driving the exhaust (FInterpTo speed). 0 = no smoothing. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|VFX|Exhaust", meta = (ClampMin = "0.0"))
+	float ExhaustThrottleSmoothingSpeed = 15.f;
+
+	/** Authority: latest applied throttle [0..1] for the exhaust (called by the movement component every tick). */
+	void SetVisualThrottle(float Throttle);
+
+	/** Immediately stops the exhaust (detach / failure / death). */
+	void StopExhaustVfx();
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Thruster")
 	UPrimitiveComponent* CollisionProxy = nullptr;
@@ -265,6 +337,13 @@ private:
 	void CacheLinkedMeshTransform();
 	void UpdateSmokeVfxFromHealth();
 	void ApplySmokeVfxActive(bool bEnable);
+	void ConfigureExhaustPresentation();
+	void UpdateExhaustVfx(float DeltaTime);
+	FTransform ComputeExhaustRelativeToPivot() const;
+
+	/** Authority-side latest throttle; clients read ReplicatedThrottle instead. */
+	float VisualThrottle = 0.f;
+	float SmoothedExhaustThrottle = 0.f;
 
 	float CurrentGimbalAngle = 0.0f;
 	float TargetGimbalAlpha = 0.0f;
@@ -300,6 +379,10 @@ protected:
 
 	UPROPERTY(ReplicatedUsing = OnRep_ReplicatedSmokeActive)
 	bool ReplicatedSmokeActive = false;
+
+	/** Quantized throttle [0..255] so clients can drive the exhaust VFX. */
+	UPROPERTY(Replicated)
+	uint8 ReplicatedThrottle = 0;
 
 	UFUNCTION()
 	void OnRep_ReplicatedGimbalTarget();

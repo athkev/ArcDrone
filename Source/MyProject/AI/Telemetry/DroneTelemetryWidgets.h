@@ -33,14 +33,10 @@ class MYPROJECT_API UDroneSchematicWidget : public UWidget
 public:
 	void SetSnapshot(const FDroneTelemetrySnapshot& InSnapshot);
 	void SetSideView(bool bInSideView);
-	void SetShowSensorRays(bool bInShow);
 	void SetViewHalfExtentCm(float InExtentCm);
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Telemetry|Schematic")
 	bool bSideView = false;
-
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Telemetry|Schematic")
-	bool bShowSensorRays = true;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Telemetry|Schematic", meta = (ClampMin = "100.0"))
 	float ViewHalfExtentCm = 280.f;

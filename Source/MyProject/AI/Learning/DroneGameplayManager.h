@@ -21,6 +21,15 @@ struct FDroneGameplayPilotMemory
 	TArray<float> AppliedActuatorAction;
 	TArray<float> LatestObservation;
 	FVector PreviousVelocity = FVector::ZeroVector;
+
+	/** Finite-difference velocity estimates of the BT-driven target / look-at (same method as training). */
+	FVector TargetVelocity = FVector::ZeroVector;
+	FVector LookAtVelocity = FVector::ZeroVector;
+	FVector PrevTargetWorld = FVector::ZeroVector;
+	FVector PrevLookAtWorld = FVector::ZeroVector;
+	bool bHasPrevTarget = false;
+	bool bHasPrevLookAt = false;
+
 	int32 LastNonFiniteObsCount = 0;
 	int32 LastClampedObsCount = 0;
 	int32 LastNonFiniteActCount = 0;
@@ -40,6 +49,10 @@ struct FDroneGameplayPilotMemory
 		AppliedActuatorAction = FDroneControlContract::GetNeutralAppliedActionArray(HoverTrimThrottle);
 		LatestObservation.Init(0.f, DroneSchemaConstants::ObservationDim);
 		PreviousVelocity = FVector::ZeroVector;
+		TargetVelocity = FVector::ZeroVector;
+		LookAtVelocity = FVector::ZeroVector;
+		bHasPrevTarget = false;
+		bHasPrevLookAt = false;
 	}
 };
 
@@ -78,6 +91,7 @@ public:
 	virtual float GetMaxAllowedSpeedForObs() const override;
 	virtual bool UseHoverTrimResidualActionsForControl() const override;
 	virtual float GetResidualThrottleHalfRangeForControl() const override;
+	virtual void GetTargetVelocitiesForObs(int32 AgentId, FVector& OutTargetVelocity, FVector& OutLookAtVelocity) const override;
 
 	/** Diagnostic accessors for BT/telemetry inspection. */
 	UFUNCTION(BlueprintPure, Category = "Learning|Diagnostics")
@@ -115,6 +129,11 @@ protected:
 	UPROPERTY(VisibleAnywhere, BlueprintReadOnly, Category = "Learning")
 	ULearningAgentsPolicy* Policy = nullptr;
 
+	/** Fixed policy decision interval (s). MUST match ADroneTrainingManager::RLStepInterval (default 0.05 = 20 Hz)
+	 *  so observations (previous action, acceleration) and actuator lag match the conditions the policy was trained under. */
+	UPROPERTY(EditAnywhere, BlueprintReadOnly, Category = "Learning", meta = (ClampMin = "0.005"))
+	float InferenceStepInterval = 0.05f;
+
 	UPROPERTY(EditAnywhere, Category = "Debug")
 	bool bDrawDebugTarget = true;
 
@@ -123,6 +142,9 @@ protected:
 
 private:
 	FString ResolveCheckpointDirectory() const;
+
+	/** Updates per-drone target / look-at velocity estimates from commander (BT) state over one decision step. */
+	void UpdateTargetVelocityEstimates(float ElapsedStepSec);
 
 	UPROPERTY()
 	TArray<ADronePawn*> ActiveDrones;
@@ -133,5 +155,6 @@ private:
 	TMap<int32, FDroneGameplayPilotMemory> PilotMemoryByAgentId;
 
 	bool bIsSetup = false;
+	float InferenceStepTimer = 0.f;
 	FString CheckpointStatusMessage = TEXT("Not initialized");
 };

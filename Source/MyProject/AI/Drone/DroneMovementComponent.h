@@ -113,8 +113,27 @@ public:
 	void GetThrusterOperationalStates(TArray<float>& OutAuthorities) const;
 	FVector GetSlotLastAppliedForceWorld(int32 SlotIndex) const;
 
-	/** Computes collective hover trim [0.05..0.95] from coupled system mass, gravity, and operational vertical thrust. */
+	/**
+	 * Computes collective hover trim [0.05..0.95] from coupled system mass, gravity, and operational vertical thrust.
+	 * Feasibility also requires a torque-balanced hover to exist when moment-balanced trims apply (see below).
+	 */
 	float ComputeHoverTrimThrottle(bool* bOutHoverFeasible = nullptr) const;
+
+	/**
+	 * Per-slot hover trims (fixed slot order). Identical to the collective trim while the thruster set is symmetric
+	 * (all slots operational at full authority). After a loss / degradation, and when bUseMomentBalancedHoverTrim is
+	 * set, each operational slot gets the trim that holds level hover with zero roll/pitch torque about the current
+	 * system COM. Returns the collective trim.
+	 *
+	 * @param bOutHoverFeasible        Lift feasible AND (when balancing applies) a torque-balanced solution exists.
+	 * @param bOutUsedMomentBalance    True when OutPerSlotTrims came from the moment-balanced solver.
+	 */
+	float ComputeHoverTrimThrottles(TArray<float>& OutPerSlotTrims, bool* bOutHoverFeasible = nullptr,
+		bool* bOutUsedMomentBalance = nullptr) const;
+
+	/** Pushed from UDroneConfig by the training and gameplay managers so both use the same action contract. */
+	void SetMomentBalancedHoverTrimEnabled(bool bEnabled) { bUseMomentBalancedHoverTrim = bEnabled; }
+	bool IsMomentBalancedHoverTrimEnabled() const { return bUseMomentBalancedHoverTrim; }
 
 	/** Blueprint-accessible hover trim getter. */
 	UFUNCTION(BlueprintPure, Category = "Drone|Movement")
@@ -171,6 +190,14 @@ protected:
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
 	bool bInstantThrusterActuatorResponse = true;
+
+	/**
+	 * When the thruster set is asymmetric (a slot lost or degraded), use torque-balanced per-slot hover trims as the
+	 * residual-action baseline instead of one collective trim. Overwritten by UDroneConfig::bUseMomentBalancedHoverTrim
+	 * when a manager registers the drone.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics")
+	bool bUseMomentBalancedHoverTrim = true;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Drone|Physics|Safety")
 	bool bEnableAngularRateClamp = false;

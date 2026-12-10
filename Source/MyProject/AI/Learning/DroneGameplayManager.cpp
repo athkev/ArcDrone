@@ -62,22 +62,37 @@ void ADroneGameplayManager::BeginPlay()
 		bAllowIncompatibleCheckpointLoad,
 		PreloadStatus);
 
-	const bool bShouldReinit = !bSnapshotLoadedIntoAsset &&
-		(NeuralNetAsset == nullptr || NeuralNetAsset->NeuralNetworkData == nullptr || NeuralNetAsset->NeuralNetworkData->IsEmpty());
+	// Settings MUST match training (memory size is part of the network compatibility hash).
+	const FLearningAgentsPolicySettings PolicySettings = DroneLearningPolicyInit::MakeDronePolicySettings();
+
+	// Without a compatible snapshot, the asset is used only if its shape/hash matches the current schema; otherwise
+	// SetupPolicy would abort. A reinitialized (random) policy is flagged loudly below.
+	const bool bAssetCompatible = DroneLearningPolicyInit::IsPolicyAssetCompatible(NeuralNetAsset, Interactor, PolicySettings);
+	const bool bShouldReinit = !bAssetCompatible;
+	(void)bSnapshotLoadedIntoAsset;
 
 	ULearningAgentsManager* ManagerRef = Manager;
 	ULearningAgentsInteractor* InteractorRef = Interactor;
-	Policy->SetupPolicy(ManagerRef, InteractorRef, nullptr, NeuralNetAsset, nullptr, true, bShouldReinit, true);
+	Policy->SetupPolicy(ManagerRef, InteractorRef, nullptr, NeuralNetAsset, nullptr, true, bShouldReinit, true, PolicySettings);
 
-	DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(
-		Policy,
-		SnapshotDir,
-		ExpectedMeta,
-		bAllowIncompatibleCheckpointLoad);
+	if (!bShouldReinit)
+	{
+		DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(
+			Policy,
+			SnapshotDir,
+			ExpectedMeta,
+			bAllowIncompatibleCheckpointLoad);
+	}
 
 	bIsSetup = DroneLearningPolicyInit::IsLivePolicyNetworkReady(Policy);
-	CheckpointStatusMessage = FString::Printf(TEXT("%s | Ready=%s | Dir=%s"),
-		*PreloadStatus, bIsSetup ? TEXT("YES") : TEXT("NO"), *SnapshotDir);
+	CheckpointStatusMessage = FString::Printf(TEXT("%s | Ready=%s | Dir=%s%s"),
+		*PreloadStatus, bIsSetup ? TEXT("YES") : TEXT("NO"), *SnapshotDir,
+		bShouldReinit ? TEXT(" | WARNING: UNTRAINED (asset incompatible with schema v4 — retrain)") : TEXT(""));
+	if (bShouldReinit)
+	{
+		UE_LOG(LogTemp, Error, TEXT("DroneGameplayManager: NeuralNetAsset is empty or incompatible with observation schema v%d / network settings. Running an UNTRAINED policy."),
+			DroneSchemaConstants::ObservationSchemaVersion);
+	}
 
 	if (!bIsSetup)
 	{
@@ -111,7 +126,8 @@ FVector ADroneGameplayManager::GetPreviousVelocityForObs(int32 AgentId) const
 
 float ADroneGameplayManager::GetObservationDeltaTimeForObs() const
 {
-	return FMath::Max(GetWorld() ? GetWorld()->GetDeltaSeconds() : (1.0f / 20.0f), KINDA_SMALL_NUMBER);
+	// Matches ADroneTrainingManager::GetObservationDeltaTimeForObs (returns its fixed RLStepInterval).
+	return FMath::Max(InferenceStepInterval, KINDA_SMALL_NUMBER);
 }
 
 void ADroneGameplayManager::StoreAgentActionForObs(int32 AgentId, const TArray<float>& Action)
@@ -170,6 +186,74 @@ float ADroneGameplayManager::GetResidualThrottleHalfRangeForControl() const
 	return DroneConfig ? DroneConfig->ResidualThrottleHalfRange : 0.55f;
 }
 
+void ADroneGameplayManager::GetTargetVelocitiesForObs(int32 AgentId, FVector& OutTargetVelocity, FVector& OutLookAtVelocity) const
+{
+	OutTargetVelocity = FVector::ZeroVector;
+	OutLookAtVelocity = FVector::ZeroVector;
+	if (const FDroneGameplayPilotMemory* Mem = PilotMemoryByAgentId.Find(AgentId))
+	{
+		OutTargetVelocity = Mem->TargetVelocity;
+		OutLookAtVelocity = Mem->LookAtVelocity;
+	}
+}
+
+void ADroneGameplayManager::UpdateTargetVelocityEstimates(float ElapsedStepSec)
+{
+	const float Dt = FMath::Max(ElapsedStepSec, KINDA_SMALL_NUMBER);
+	const float JumpThreshold = DroneConfig ? DroneConfig->TargetJumpSpeedThresholdCmSec : 2500.f;
+
+	for (ADronePawn* Drone : ActiveDrones)
+	{
+		if (!IsValid(Drone))
+		{
+			continue;
+		}
+		const int32* IdPtr = DroneAgentIds.Find(Drone);
+		FDroneGameplayPilotMemory* Mem = IdPtr ? PilotMemoryByAgentId.Find(*IdPtr) : nullptr;
+		if (!Mem)
+		{
+			continue;
+		}
+
+		// Target: BT commander target. No target => zero velocity (matches the observation's "target = self" fallback).
+		if (Drone->HasCommanderTarget())
+		{
+			const FVector Cur = Drone->GetCommanderTargetLocation();
+			FVector Vel = Mem->bHasPrevTarget ? (Cur - Mem->PrevTargetWorld) / Dt : FVector::ZeroVector;
+			if (Vel.SizeSquared() > FMath::Square(JumpThreshold))
+			{
+				Vel = FVector::ZeroVector; // BT re-assignment / teleport, not motion
+			}
+			Mem->TargetVelocity = Vel;
+			Mem->PrevTargetWorld = Cur;
+			Mem->bHasPrevTarget = true;
+		}
+		else
+		{
+			Mem->TargetVelocity = FVector::ZeroVector;
+			Mem->bHasPrevTarget = false;
+		}
+
+		FVector LookAtWorld;
+		if (Drone->GetCommanderLookAtTarget(LookAtWorld))
+		{
+			FVector Vel = Mem->bHasPrevLookAt ? (LookAtWorld - Mem->PrevLookAtWorld) / Dt : FVector::ZeroVector;
+			if (Vel.SizeSquared() > FMath::Square(JumpThreshold))
+			{
+				Vel = FVector::ZeroVector;
+			}
+			Mem->LookAtVelocity = Vel;
+			Mem->PrevLookAtWorld = LookAtWorld;
+			Mem->bHasPrevLookAt = true;
+		}
+		else
+		{
+			Mem->LookAtVelocity = FVector::ZeroVector;
+			Mem->bHasPrevLookAt = false;
+		}
+	}
+}
+
 bool ADroneGameplayManager::IsDroneRegistered(const ADronePawn* Drone) const
 {
 	return Drone != nullptr && DroneAgentIds.Contains(const_cast<ADronePawn*>(Drone));
@@ -205,6 +289,11 @@ void ADroneGameplayManager::RegisterDrone(ADronePawn* Drone)
 	if (DroneConfig)
 	{
 		Drone->ApplyPhysicsProfileCalibration(DroneConfig->PhysicsProfile);
+		Drone->ApplyThrusterDamageModel(DroneConfig->bScaleMaxThrustWithHealth, DroneConfig->MinDegradedThrustFraction);
+		if (Drone->MovementComp)
+		{
+			Drone->MovementComp->SetMomentBalancedHoverTrimEnabled(DroneConfig->bUseMomentBalancedHoverTrim);
+		}
 	}
 
 	if (!Drone->MovementComp || !Drone->MovementComp->ValidateAndBuildSlotTable())
@@ -297,32 +386,46 @@ void ADroneGameplayManager::Tick(float DeltaTime)
 		return;
 	}
 
-	for (TPair<int32, FDroneGameplayPilotMemory>& Pair : PilotMemoryByAgentId)
+	// Fixed-rate decisions, identical cadence to training (timer reset to 0 like ADroneTrainingManager::Tick).
+	// Actuator targets persist on the movement component between decisions.
+	InferenceStepTimer += DeltaTime;
+	const bool bRunDecisionStep = InferenceStepTimer >= InferenceStepInterval;
+	if (bRunDecisionStep)
 	{
-		Pair.Value.PreviousAction = Pair.Value.CurrentAction;
-	}
+		const float ElapsedStepSec = InferenceStepTimer;
+		InferenceStepTimer = 0.f;
 
-	Policy->RunInference(0.0f);
+		for (TPair<int32, FDroneGameplayPilotMemory>& Pair : PilotMemoryByAgentId)
+		{
+			Pair.Value.PreviousAction = Pair.Value.CurrentAction;
+		}
 
-	for (ADronePawn* Drone : ActiveDrones)
-	{
-		if (!IsValid(Drone))
+		UpdateTargetVelocityEstimates(ElapsedStepSec);
+
+		Policy->RunInference(0.0f);
+
+		// Snapshot velocity right after the observation was gathered, so the next step's
+		// acceleration observation spans exactly one decision interval (same as training).
+		for (ADronePawn* Drone : ActiveDrones)
 		{
-			continue;
-		}
-		const int32* IdPtr = DroneAgentIds.Find(Drone);
-		if (!IdPtr)
-		{
-			continue;
-		}
-		FDroneGameplayPilotMemory* Mem = PilotMemoryByAgentId.Find(*IdPtr);
-		if (!Mem)
-		{
-			continue;
-		}
-		if (UPrimitiveComponent* PhysBody = Drone->GetPhysicsBody())
-		{
-			Mem->PreviousVelocity = PhysBody->GetPhysicsLinearVelocity();
+			if (!IsValid(Drone))
+			{
+				continue;
+			}
+			const int32* IdPtr = DroneAgentIds.Find(Drone);
+			if (!IdPtr)
+			{
+				continue;
+			}
+			FDroneGameplayPilotMemory* Mem = PilotMemoryByAgentId.Find(*IdPtr);
+			if (!Mem)
+			{
+				continue;
+			}
+			if (UPrimitiveComponent* PhysBody = Drone->GetPhysicsBody())
+			{
+				Mem->PreviousVelocity = PhysBody->GetPhysicsLinearVelocity();
+			}
 		}
 	}
 

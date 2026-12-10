@@ -67,4 +67,19 @@ public:
 		OutEpisodeSpeedLimitCmSec = 0.f;
 		return false;
 	}
+
+	/**
+	 * World-space velocity estimates (cm/s) of the navigation target and look-at point, measured by finite
+	 * difference over one decision interval (identical method in training and gameplay). Teleports/BT
+	 * reassignments read as zero velocity. Defaults to zero for implementers that do not track them.
+	 */
+	virtual void GetTargetVelocitiesForObs(int32 AgentId, FVector& OutTargetVelocity, FVector& OutLookAtVelocity) const
+	{
+		(void)AgentId;
+		OutTargetVelocity = FVector::ZeroVector;
+		OutLookAtVelocity = FVector::ZeroVector;
+	}
+
+	/** Training-only observation noise multiplier (0 = no noise). Gameplay must return 0. */
+	virtual float GetObservationNoiseScaleForObs() const { return 0.f; }
 };

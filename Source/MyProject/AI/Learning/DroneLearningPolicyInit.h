@@ -6,6 +6,9 @@
 class ULearningAgentsPolicy;
 class ULearningAgentsCritic;
 class ULearningAgentsNeuralNetwork;
+class ULearningAgentsInteractor;
+struct FLearningAgentsPolicySettings;
+struct FLearningAgentsCriticSettings;
 class UDroneConfig;
 class ADronePawn;
 
@@ -87,4 +90,27 @@ namespace DroneLearningPolicyInit
 
 	MYPROJECT_API bool IsLivePolicyNetworkReady(ULearningAgentsPolicy* Policy);
 	MYPROJECT_API bool TryLoadSnapshotIntoNetwork(ULearningAgentsNeuralNetwork* Net, const FString& AbsolutePath);
+
+	/** Single source of truth for policy network settings (training AND gameplay must match, esp. memory size). */
+	MYPROJECT_API FLearningAgentsPolicySettings MakeDronePolicySettings();
+
+	/** Single source of truth for critic network settings. */
+	MYPROJECT_API FLearningAgentsCriticSettings MakeDroneCriticSettings();
+
+	/**
+	 * True if PolicyAsset holds a non-empty network whose Learning Agents compatibility hash matches what
+	 * ULearningAgentsPolicy::SetupPolicy expects for this interactor + settings. If this is false and the asset
+	 * is passed with bReinitializePolicyNetwork = false, SetupPolicy logs an error and aborts.
+	 * Interactor must already be set up.
+	 */
+	MYPROJECT_API bool IsPolicyAssetCompatible(
+		const ULearningAgentsNeuralNetwork* PolicyAsset,
+		const ULearningAgentsInteractor* Interactor,
+		const FLearningAgentsPolicySettings& PolicySettings);
+
+	/** Same check for the critic (hash = memory state size + encoded observation size). */
+	MYPROJECT_API bool IsCriticAssetCompatible(
+		const ULearningAgentsNeuralNetwork* CriticAsset,
+		const ULearningAgentsInteractor* Interactor,
+		const FLearningAgentsPolicySettings& PolicySettings);
 }

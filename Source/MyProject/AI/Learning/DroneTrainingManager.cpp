@@ -10,7 +10,6 @@
 #include "../Drone/DroneMovementComponent.h"
 #include "../Drone/DroneThrusterAssembly.h"
 #include "../Drone/ThrusterComponent.h"
-#include "../Drone/DroneSensorComponent.h"
 #include "../Drone/DroneConfig.h"
 #include "../Drone/DroneHeadingObjective.h"
 #include "Kismet/GameplayStatics.h"
@@ -61,6 +60,21 @@ namespace
         return DesiredLookDir;
     }
 
+    /**
+     * Total tilt from world vertical in degrees [0..180], from the body up-vector.
+     * Unlike max(|Euler pitch|, |Euler roll|) this is free of gimbal-lock artifacts near 90° pitch and
+     * correctly measures combined (diagonal) pitch+roll tilt. 0 = level, 90 = on its side, 180 = inverted.
+     */
+    static float GetTiltFromVerticalDeg(const AActor* Actor)
+    {
+        if (!Actor)
+        {
+            return 0.f;
+        }
+        const float UpZ = FMath::Clamp(Actor->GetActorUpVector().Z, -1.f, 1.f);
+        return FMath::RadiansToDegrees(FMath::Acos(UpZ));
+    }
+
     static bool IsPhase2Training(const EDroneTrainingPhase Phase)
     {
         return Phase == EDroneTrainingPhase::Phase2_FixedYaw;
@@ -84,58 +98,86 @@ namespace
         return Config ? Config->ProgressDistanceEpsilonCm : 35.f;
     }
 
-    static float GetPathLookAheadDistanceCm(const UDroneConfig* Config, const float SpeedLimitCmSec)
+
+    static float GetSuccessRadiusCm(const UDroneConfig* Config)
+    {
+        return Config ? FMath::Max(Config->JackpotSuccessRadiusCm, 50.f) : 200.f;
+    }
+
+    /** Active speed ceiling (cm/s): episode speed limit if set, else the global maximum. */
+    static float GetActiveSpeedCeilingCmSec(const UDroneConfig* Config, const FDroneTrainingState& State)
+    {
+        if (State.EpisodeSpeedLimit > 1.f)
+        {
+            return State.EpisodeSpeedLimit;
+        }
+        return Config ? Config->MaxAllowedSpeed : 2000.f;
+    }
+
+    /** Success-gate speed threshold (cm/s, measured relative to the target). */
+    static float GetSuccessSpeedThresholdCmSec(const UDroneConfig* Config, const FDroneTrainingState& State)
     {
         if (!Config)
         {
-            return 400.f;
+            return 150.f;
         }
-        const float SpeedForLookAhead = FMath::Max(SpeedLimitCmSec, 1.f);
-        const float Horizon = FMath::Max(Config->PathLookAheadTimeHorizon, 0.01f);
-        const float MinLA = FMath::Max(Config->PathLookAheadDistance, 1.f);
-        const float MaxLA = FMath::Max(Config->PathLookAheadMaxDistance, MinLA);
-        return FMath::Clamp(SpeedForLookAhead * Horizon, MinLA, MaxLA);
+        return FMath::Min(Config->JackpotSpeedThresholdMaxCm,
+            GetActiveSpeedCeilingCmSec(Config, State) * Config->JackpotSpeedLimitFraction);
     }
 
-    static float GetBrakingStartDistanceCm(const UDroneConfig* Config, const EDroneTrainingPhase Phase, const float VelActiveCeilingCmSec)
+    /** Number of thruster slots that are no longer operational (detached / destroyed). */
+    static int32 CountLostThrusters(const ADronePawn* Drone)
     {
-        if (!Config)
+        if (!Drone || !Drone->MovementComp)
         {
-            return 1000.f;
+            return 0;
         }
-
-        if (IsPhase2Training(Phase) && Config->Phase2BrakingStartDistanceCm > 0.f)
+        int32 Lost = 0;
+        for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
         {
-            return Config->Phase2BrakingStartDistanceCm;
+            Lost += Drone->MovementComp->IsSlotOperational(SlotIdx) ? 0 : 1;
         }
-
-        float BrakingStart = Config->BrakingStartDistanceCm;
-        if (Config->bScaleBrakingStartWithLookAhead)
-        {
-            const float LookAhead = GetPathLookAheadDistanceCm(Config, VelActiveCeilingCmSec);
-            const float SuccessRadius = FMath::Max(Config->JackpotSuccessRadiusCm, 50.f);
-            BrakingStart = FMath::Max(BrakingStart, LookAhead + SuccessRadius);
-        }
-
-        return BrakingStart;
+        return Lost;
     }
 
-    static float GetSpeedUtilizationFadeRadiusCm(const UDroneConfig* Config, const EDroneTrainingPhase Phase)
+    static int32 GetMaxThrusterLosses(const UDroneConfig* Config)
     {
-        if (Config && IsPhase2Training(Phase) && Config->Phase2SpeedUtilizationFadeRadius > 0.f)
-        {
-            return Config->Phase2SpeedUtilizationFadeRadius;
-        }
-        return Config ? Config->SpeedUtilizationFadeRadius : 600.f;
+        return Config ? FMath::Clamp(Config->MaxThrusterLossesPerEpisode, 0, DroneSchemaConstants::NumThrusterSlots - 1) : 1;
     }
 
-    static float GetStayAloftMaxAltitudeDiffCm(const UDroneConfig* Config, const EDroneTrainingPhase Phase)
+    /** Post-thruster-loss recovery weight: 1 at the loss, linearly 0 at the end of the window, 0 outside it. */
+    static float GetThrusterLossRecoveryWeight(const UDroneConfig* Config, const FDroneTrainingState& State)
     {
-        if (Config && IsPhase2Training(Phase) && Config->Phase2StayAloftMaxAltitudeDiffCm > 0.f)
+        const float Window = Config ? Config->ThrusterLossRecoveryWindowSec : 0.f;
+        if (Window <= KINDA_SMALL_NUMBER || State.ThrusterLossTimeSec < 0.f)
         {
-            return Config->Phase2StayAloftMaxAltitudeDiffCm;
+            return 0.f;
         }
-        return Config ? Config->StayAloftMaxAltitudeDiffCm : 250.f;
+        const float Elapsed = FMath::Max(State.TimeInEpisode - State.ThrusterLossTimeSec, 0.f);
+        return FMath::Clamp(1.f - Elapsed / Window, 0.f, 1.f);
+    }
+
+    /**
+     * Training-only body damage: never lets BodyHealth reach 0, because body "death" detaches every thruster
+     * (gameplay destruction behaviour) which is not a recoverable training scenario.
+     */
+    static void ApplyNonLethalBodyDamage(ADronePawn* Drone, float Damage)
+    {
+        if (!Drone || Damage <= 0.f)
+        {
+            return;
+        }
+        const float Allowed = FMath::Min(Damage, FMath::Max(Drone->BodyHealth - 1.f, 0.f));
+        if (Allowed > 0.f)
+        {
+            Drone->ModifyBodyHealth(-Allowed);
+        }
+    }
+
+    static FVector RandomHorizontalUnitVector()
+    {
+        const float Theta = FMath::FRandRange(0.f, 2.f * PI);
+        return FVector(FMath::Cos(Theta), FMath::Sin(Theta), 0.f);
     }
 
     static float GetPhase2MaxSampledSpeedLimitCm(const UDroneConfig* Config)
@@ -239,6 +281,9 @@ void ADroneTrainingManager::BeginPlay()
             Interactor->SetupInteractor(ManagerRef);
         }
 
+        const FLearningAgentsPolicySettings PolicySettings = DroneLearningPolicyInit::MakeDronePolicySettings();
+        bool bPolicyColdStarted = true;
+
         if (Policy && Interactor)
         {
             FString PreloadStatus;
@@ -249,20 +294,34 @@ void ADroneTrainingManager::BeginPlay()
                 bAllowIncompatibleCheckpointLoad,
                 PreloadStatus);
 
-            const bool bShouldReinit = !bSnapshotLoaded &&
-                (NeuralNetAsset == nullptr ||
-                 NeuralNetAsset->NeuralNetworkData == nullptr ||
-                 NeuralNetAsset->NeuralNetworkData->IsEmpty());
+            // Reinitialize unless we have weights that are BOTH from a compatible snapshot (or an explicitly allowed
+            // asset warm start) AND shape/hash compatible with the current schema + network settings. Passing an
+            // incompatible asset with reinit=false makes SetupPolicy abort, leaving no usable policy.
+            const bool bAssetCompatible = DroneLearningPolicyInit::IsPolicyAssetCompatible(NeuralNetAsset, Interactor, PolicySettings);
+            const bool bHaveTrustedWeights = bSnapshotLoaded || bWarmStartFromAssetsWithoutSnapshot;
+            const bool bShouldReinit = !bAssetCompatible || !bHaveTrustedWeights;
+            bPolicyColdStarted = bShouldReinit;
 
-            Policy->SetupPolicy(ManagerRef, InteractorRef, nullptr, NeuralNetAsset, nullptr, true, bShouldReinit, true);
+            Policy->SetupPolicy(ManagerRef, InteractorRef, nullptr, NeuralNetAsset, nullptr, true, bShouldReinit, true, PolicySettings);
 
-            DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(
-                Policy,
-                ActiveCheckpointDirectory,
-                ExpectedMeta,
-                bAllowIncompatibleCheckpointLoad);
+            if (!bShouldReinit)
+            {
+                // Encoder/decoder are always re-created above, so their trained weights must come from disk.
+                DroneLearningPolicyInit::ApplyDiskSnapshotsToLivePolicy(
+                    Policy,
+                    ActiveCheckpointDirectory,
+                    ExpectedMeta,
+                    bAllowIncompatibleCheckpointLoad);
+            }
+            else
+            {
+                PreloadStatus += bAssetCompatible
+                    ? TEXT(" | COLD START (no compatible snapshot; asset warm start disabled)")
+                    : TEXT(" | COLD START (asset empty or incompatible with schema v4 / network settings)");
+            }
 
             CheckpointStatusMessage = PreloadStatus;
+            UE_LOG(LogTemp, Warning, TEXT("[CheckpointLoader] Policy: %s"), *CheckpointStatusMessage);
             if (ULearningAgentsNeuralNetwork* LivePolicyNet = Policy->GetPolicyNetworkAsset())
             {
                 TransientPolicyNet = LivePolicyNet;
@@ -289,18 +348,25 @@ void ADroneTrainingManager::BeginPlay()
                     bAllowIncompatibleCheckpointLoad,
                     CriticStatus);
 
-                const bool bShouldReinitCritic = !bCriticSnapshotLoaded &&
-                    (CriticNeuralNetAsset == nullptr ||
-                     CriticNeuralNetAsset->NeuralNetworkData == nullptr ||
-                     CriticNeuralNetAsset->NeuralNetworkData->IsEmpty());
+                // A cold-started policy always gets a fresh critic (a value function trained for other weights /
+                // another schema would only mislead the first PPO iterations).
+                const bool bCriticAssetCompatible = DroneLearningPolicyInit::IsCriticAssetCompatible(CriticNeuralNetAsset, Interactor, PolicySettings);
+                const bool bHaveTrustedCriticWeights = bCriticSnapshotLoaded || bWarmStartFromAssetsWithoutSnapshot;
+                const bool bShouldReinitCritic = bPolicyColdStarted || !bCriticAssetCompatible || !bHaveTrustedCriticWeights;
 
-                Critic->SetupCritic(ManagerRef, InteractorRef, PolicyRef, CriticNeuralNetAsset, bShouldReinitCritic, FLearningAgentsCriticSettings(), 1234);
+                Critic->SetupCritic(ManagerRef, InteractorRef, PolicyRef, CriticNeuralNetAsset, bShouldReinitCritic,
+                    DroneLearningPolicyInit::MakeDroneCriticSettings(), 1234);
 
-                DroneLearningPolicyInit::ApplyDiskSnapshotToLiveCritic(
-                    Critic,
-                    ActiveCheckpointDirectory,
-                    ExpectedMeta,
-                    bAllowIncompatibleCheckpointLoad);
+                if (!bShouldReinitCritic)
+                {
+                    DroneLearningPolicyInit::ApplyDiskSnapshotToLiveCritic(
+                        Critic,
+                        ActiveCheckpointDirectory,
+                        ExpectedMeta,
+                        bAllowIncompatibleCheckpointLoad);
+                }
+                UE_LOG(LogTemp, Warning, TEXT("[CheckpointLoader] Critic: %s%s"), *CriticStatus,
+                    bShouldReinitCritic ? TEXT(" | COLD START") : TEXT(""));
 
                 if (ULearningAgentsNeuralNetwork* LiveCriticNet = Critic->GetCriticNetworkAsset())
                 {
@@ -351,9 +417,16 @@ void ADroneTrainingManager::BeginPlay()
                     ADronePawn* NewDrone = GetWorld()->SpawnActor<ADronePawn>(DroneClass, CellLocation, SpawnRotation);
                     if (NewDrone)
                     {
+                        // Training drones are reset, never destroyed: lethal events are reported via ConsumeLethalEvent.
+                        NewDrone->SetDeathEnabled(false);
                         if (DroneConfig)
                         {
                             NewDrone->ApplyPhysicsProfileCalibration(DroneConfig->PhysicsProfile);
+                            NewDrone->ApplyThrusterDamageModel(DroneConfig->bScaleMaxThrustWithHealth, DroneConfig->MinDegradedThrustFraction);
+                            if (NewDrone->MovementComp)
+                            {
+                                NewDrone->MovementComp->SetMomentBalancedHoverTrimEnabled(DroneConfig->bUseMomentBalancedHoverTrim);
+                            }
                         }
                         if (NewDrone->MovementComp)
                         {
@@ -415,13 +488,8 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         return;
     }
 
-    const bool bPhase1CalmGuard = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
-        && DroneConfig && DroneConfig->bEnforceCalmPhase1Baseline;
-    const float EffectiveWindStrength = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->WindStrength : 0.f);
-    const float EffectiveFailureChance = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->ThrusterFailureChancePerSecond : 0.f);
-    const float EffectiveImpactChance = bPhase1CalmGuard ? 0.f : (DroneConfig ? DroneConfig->ImpactPunchChancePerSecond : 0.f);
-
-    if (DroneConfig && EffectiveWindStrength > 0.f)
+    // Wind direction is shared; whether it applies is decided per agent (episode phase may be a replay phase).
+    if (DroneConfig && DroneConfig->WindStrength > 0.f)
     {
         WindTimer += DeltaTime;
         if (WindTimer >= DroneConfig->WindGustInterval)
@@ -437,19 +505,39 @@ void ADroneTrainingManager::Tick(float DeltaTime)
     {
         FDroneTrainingState& State = ActiveDrones[i];
         if (!State.Drone || State.AgentId == -1) continue;
+
+        // An episode end is already pending for this agent (set on an earlier frame); the trainer will
+        // reset it at the next RL step. Re-running the checks on intermediate frames would stack terminal
+        // penalties / jackpots multiple times and could overwrite Termination with Truncation (or the reason).
+        if (State.CurrentCompletion != ELearningAgentsCompletion::Running)
+        {
+            State.bTerminatedThisTick = true;
+            continue;
+        }
         State.bTerminatedThisTick = false;
+
+        const EDroneTrainingPhase EpisodePhase = State.EpisodePhase;
+        const bool bDisturbancesActive = AreDisturbancesActiveForPhase(EpisodePhase);
+        const float EffectiveWindStrength = (bDisturbancesActive && DroneConfig) ? DroneConfig->WindStrength : 0.f;
+        const float EffectiveFailureChance = (bDisturbancesActive && DroneConfig) ? DroneConfig->ThrusterFailureChancePerSecond : 0.f;
+        const float EffectiveImpactChance = (bDisturbancesActive && DroneConfig) ? DroneConfig->ImpactPunchChancePerSecond : 0.f;
 
         State.TimeInEpisode += DeltaTime;
         State.TimeSinceReset += DeltaTime;
         State.TimeSinceLastWaypoint += DeltaTime;
+        State.TimeSinceLastPositionJackpot += DeltaTime;
 
-        if (CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
+        if (EpisodePhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
         {
-            State.TimeSinceLastPositionJackpot += DeltaTime;
             UpdatePhase4LookAt(State, DeltaTime);
         }
 
-        if (CurrentTrainingPhase == EDroneTrainingPhase::Phase5_ContinuousPatrol && State.TimeSinceLastWaypoint > 25.0f && !State.bTerminatedThisTick)
+        if (State.bMovingTargetEpisode || State.bTargetJumpsEnabled)
+        {
+            UpdateMovingTarget(State, DeltaTime);
+        }
+
+        if (EpisodePhase == EDroneTrainingPhase::Phase5_ContinuousPatrol && State.TimeSinceLastWaypoint > 25.0f && !State.bTerminatedThisTick)
         {
             State.bTerminatedThisTick = true;
             State.LastResetReason = "WAYPOINT TIMEOUT (Farming Prevented)";
@@ -459,7 +547,7 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         }
 
         // --- PHASE 5: NavMesh corridor waypoint advancement (mirrors BTTask_FollowNavPath) ---
-        if (CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor
+        if (EpisodePhase == EDroneTrainingPhase::Phase6_NavMeshCorridor
             && !State.bTerminatedThisTick && State.Drone)
         {
             const FVector DroneLoc5 = State.Drone->GetActorLocation();
@@ -626,24 +714,6 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             {
                 MoveComp->SetDrawDebugForces(bDrawThrusterForces && bShouldDrawLines);
             }
-            if (UDroneSensorComponent* SensorComp = State.Drone->FindComponentByClass<UDroneSensorComponent>())
-            {
-                SensorComp->bDrawDebugLines = bDrawSensorLines && bShouldDrawLines;
-                // SYNC: Keep sensor ray length in-step with the config value.
-                // The SensorComponent has its own Range property that defaults to 1000;
-                // without this sync the debug lines and the actual hit-distance would
-                // disagree with whatever is set in DroneConfig::SensorRange.
-                if (DroneConfig && DroneConfig->SensorRange >= 0.f)
-                {
-                    SensorComp->Range = DroneConfig->SensorRange;
-                }
-                if (DroneConfig)
-                {
-                    SensorComp->DroneRadius = DroneConfig->GetEffectiveEnvelopeRadiusCm();
-                    SensorComp->EnvelopeExtentsCm = DroneConfig->PhysicsProfile.CollisionEnvelopeExtentsCm;
-                    SensorComp->bUseDirectionalEnvelope = DroneConfig->PhysicsProfile.bUseDirectionalSensorEnvelope;
-                }
-            }
         }
 
         // --- THRUSTER FAILURE LOGIC (slot-ordered) ---
@@ -653,23 +723,18 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             {
                 if (State.Drone && State.Drone->MovementComp)
                 {
-                    bool bHasFailedThruster = false;
                     TArray<int32> HealthySlots;
                     for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
                     {
                         UThrusterComponent* Thr = State.Drone->MovementComp->GetThrusterBySlotIndex(SlotIdx);
-                        if (Thr && Thr->IsDetached())
-                        {
-                            bHasFailedThruster = true;
-                            break;
-                        }
-                        else if (Thr && Thr->IsOperational())
+                        if (Thr && Thr->IsOperational())
                         {
                             HealthySlots.Add(SlotIdx);
                         }
                     }
 
-                    if (!bHasFailedThruster && HealthySlots.Num() > 0)
+                    // Respect the per-episode thruster-loss budget (default: one).
+                    if (CountLostThrusters(State.Drone) < GetMaxThrusterLosses(DroneConfig) && HealthySlots.Num() > 0)
                     {
                         const int32 ChosenSlotIdx = HealthySlots[FMath::RandRange(0, HealthySlots.Num() - 1)];
                         UThrusterComponent* HitThruster = State.Drone->MovementComp->GetThrusterBySlotIndex(ChosenSlotIdx);
@@ -727,7 +792,7 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                         if (BodyDamage > 0.f)
                         {
                             PhysBody->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, ImpactWorldPt);
-                            State.Drone->ModifyBodyHealth(-BodyDamage);
+                            ApplyNonLethalBodyDamage(State.Drone, BodyDamage);
 
                             State.bDisturbanceActive = true;
                             State.bRecoveredFromDisturbance = false;
@@ -762,9 +827,18 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                                 DroneConfig->ImpactPunchThrusterDamageNormalizedMin,
                                 DroneConfig->ImpactPunchThrusterDamageNormalizedMax);
 
-                            const float RawDamage = FMath::Clamp(NormalizedDamage, 0.f, 10.f) * HitThruster->MaxHealth;
+                            float RawDamage = FMath::Clamp(NormalizedDamage, 0.f, 10.f) * HitThruster->MaxHealth;
+
+                            // Loss budget spent: the punch still pushes and damages, but may not detach this thruster.
+                            if (CountLostThrusters(State.Drone) >= GetMaxThrusterLosses(DroneConfig))
+                            {
+                                RawDamage = FMath::Min(RawDamage, FMath::Max(HitThruster->Health - 1.f, 0.f));
+                            }
+
+                            // NormalizedAmount = 0 so a clamped RawDamage of 0 really applies no damage
+                            // (ApplyNormalizedDamage falls back to NormalizedAmount when RawDamage <= 0).
                             HitThruster->ApplyNormalizedDamage(
-                                NormalizedDamage,
+                                0.f,
                                 ImpulseDir,
                                 RawDamage,
                                 HitLocation);
@@ -785,7 +859,7 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                         if (BodyDamage > 0.f)
                         {
                             PhysBody->AddImpulseAtLocation(ImpulseDir * State.Drone->BodyDamageImpulseStrength, PhysBody->GetComponentLocation());
-                            State.Drone->ModifyBodyHealth(-BodyDamage);
+                            ApplyNonLethalBodyDamage(State.Drone, BodyDamage);
                         }
                     }
                 }
@@ -802,8 +876,49 @@ void ADroneTrainingManager::Tick(float DeltaTime)
 
         UpdateDisturbanceRecoveryMetrics(State, DeltaTime);
 
+        // --- Thruster-loss detection (any source: random failure, impact, start-detach, projectiles) ---
+        // A new loss opens the recovery window and re-evaluates torque-balanced hover feasibility.
+        if (State.Drone && State.Drone->MovementComp)
+        {
+            const int32 LostNow = CountLostThrusters(State.Drone);
+            if (LostNow > State.LastLostThrusterCount)
+            {
+                State.ThrusterLossTimeSec = State.TimeInEpisode;
+
+                TArray<float> PerSlotTrims;
+                bool bUsedMomentBalance = false;
+                State.Drone->MovementComp->ComputeHoverTrimThrottles(PerSlotTrims, &State.bHoverFeasibleAfterFailure, &bUsedMomentBalance);
+                if (State.AgentId == 0 && PerSlotTrims.Num() == DroneSchemaConstants::NumThrusterSlots)
+                {
+                    UE_LOG(LogTemp, Warning,
+                        TEXT("[Drone AI] Agent 0 thruster loss (lost=%d) | HoverFeasible=%s Balanced=%s | Trims FL=%.3f FR=%.3f BL=%.3f BR=%.3f"),
+                        LostNow,
+                        State.bHoverFeasibleAfterFailure ? TEXT("YES") : TEXT("NO"),
+                        bUsedMomentBalance ? TEXT("YES") : TEXT("NO"),
+                        PerSlotTrims[0], PerSlotTrims[1], PerSlotTrims[2], PerSlotTrims[3]);
+                }
+            }
+            State.LastLostThrusterCount = LostNow;
+        }
+        const float LossRecoveryWeight = GetThrusterLossRecoveryWeight(DroneConfig, State);
+
+        // --- Unrecoverable thruster loss safety net ---
+        // More losses than the budget, or a loss that makes hover physically impossible, is not a learnable
+        // recovery scenario. End it as a Truncation (no penalty: not the policy's fault) to keep it out of the data.
+        if (!State.bTerminatedThisTick && State.Drone)
+        {
+            const int32 LostThrusters = CountLostThrusters(State.Drone);
+            if (LostThrusters > GetMaxThrusterLosses(DroneConfig) || (LostThrusters > 0 && !State.bHoverFeasibleAfterFailure))
+            {
+                State.bTerminatedThisTick = true;
+                State.LastResetReason = "UNRECOVERABLE_THRUSTER_LOSS";
+                if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Truncation; }
+                else { ResetAgent(State.AgentId, State.LastResetReason); continue; }
+            }
+        }
+
         // --- 2. Global Timeout Check ---
-        if (DroneConfig && State.TimeInEpisode >= DroneConfig->MaxEpisodeTime)
+        if (!State.bTerminatedThisTick && DroneConfig && State.TimeInEpisode >= DroneConfig->MaxEpisodeTime)
         {
             State.bTerminatedThisTick = true;
             State.LastResetReason = "TIMEOUT";
@@ -849,7 +964,8 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                         State.bTerminatedThisTick = true;
                         State.LastResetReason = "SPIN_LIMIT";
                         State.PendingReward += (DroneConfig->RewardWeights.CrashPenalty * 0.5f);
-                        if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Truncation; }
+                        // Penalized failure => Termination (no value bootstrap), otherwise PPO dilutes the penalty.
+                        if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Termination; }
                         else { ResetAgent(State.AgentId, State.LastResetReason); continue; }
                     }
                 }
@@ -875,8 +991,20 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                 State.BestAbsZErrorCm = AbsZErrTick;
             }
 
-            const float ProgressEpsilonCm = GetProgressDistanceEpsilonCm(DroneConfig, CurrentTrainingPhase);
-            const bool bMade3DProgress = distFromTarget < (State.BestDistanceToTarget - ProgressEpsilonCm);
+            // Post-thruster-loss recovery window: stabilizing is the job, not progress. Re-baseline the progress
+            // references every tick so the timer starts fresh from wherever the drone is when the window ends.
+            if (LossRecoveryWeight > 0.f)
+            {
+                State.BestDistanceToTarget = distFromTarget;
+                State.BestAbsZErrorCm = AbsZErrTick;
+                State.TimeWithoutProgress = 0.f;
+            }
+
+            const float ProgressEpsilonCm = GetProgressDistanceEpsilonCm(DroneConfig, EpisodePhase);
+            // Holding position at (or tracking) the goal is the desired behaviour, not a stall: continuous episodes
+            // (Phase 4 hold, moving targets) would otherwise be terminated a few seconds after arriving.
+            const bool bHoldingAtGoal = distFromTarget <= GetSuccessRadiusCm(DroneConfig) * 1.5f;
+            const bool bMade3DProgress = bHoldingAtGoal || distFromTarget < (State.BestDistanceToTarget - ProgressEpsilonCm);
             const float XYDistTick = FVector::Dist2D(State.Drone->GetActorLocation(), State.EpisodeTarget);
             const bool bMadeZProgress = (SignedZErrTick > DroneConfig->ZProgressMinAltitudeErrorCm)
                 && (XYDistTick < DroneConfig->ZProgressMaxXYCm)
@@ -895,12 +1023,13 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             if (!bMade3DProgress && !bMadeZProgress)
             {
                 State.TimeWithoutProgress += DeltaTime;
-                if (State.TimeWithoutProgress >= GetNoProgressTimeoutSec(DroneConfig, CurrentTrainingPhase))
+                if (State.TimeWithoutProgress >= GetNoProgressTimeoutSec(DroneConfig, EpisodePhase))
                 {
                     State.bTerminatedThisTick = true;
                     State.LastResetReason = "NO_PROGRESS";
                     State.PendingReward += (DroneConfig->RewardWeights.BoundsPenalty * 0.8f);
-                    if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Truncation; }
+                    // Penalized failure => Termination (no value bootstrap), otherwise PPO dilutes the penalty.
+                    if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Termination; }
                     else { ResetAgent(State.AgentId, State.LastResetReason); continue; }
                 }
             }
@@ -913,14 +1042,18 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         static constexpr float StuckSpeedThreshold = 40.f;   // cm/s
         static constexpr float StuckTimeTolerance  = 6.0f;   // seconds
         static constexpr float StuckMinTargetDist  = 300.f;
-        const bool bStuckCheckEnabled = (CurrentTrainingPhase == EDroneTrainingPhase::Phase3_FullDecoupling
-                                      || CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking
-                                      || CurrentTrainingPhase == EDroneTrainingPhase::Phase5_ContinuousPatrol
-                                      || CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor);
+        const bool bStuckCheckEnabled = (EpisodePhase == EDroneTrainingPhase::Phase3_FullDecoupling
+                                      || EpisodePhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking
+                                      || EpisodePhase == EDroneTrainingPhase::Phase5_ContinuousPatrol
+                                      || EpisodePhase == EDroneTrainingPhase::Phase6_NavMeshCorridor);
         if (bStuckCheckEnabled && !State.bTerminatedThisTick && !State.bRecentlyReset)
         {
             float currentSpeed = State.Drone->GetVelocity().Size();
-            if (currentSpeed < StuckSpeedThreshold && distFromTarget > StuckMinTargetDist)
+            if (LossRecoveryWeight > 0.f)
+            {
+                State.TimeAtLowSpeed = 0.f; // Hovering still while recovering from a thruster loss is not "stuck".
+            }
+            else if (currentSpeed < StuckSpeedThreshold && distFromTarget > StuckMinTargetDist)
             {
                 State.TimeAtLowSpeed += DeltaTime;
                 if (State.TimeAtLowSpeed >= StuckTimeTolerance)
@@ -944,14 +1077,26 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             State.TimeAtLowSpeed = 0.f;
         }
 
-        // --- 4. Crash / Impact Penalty Logic ---
-        if (!State.bTerminatedThisTick && !State.bRecentlyReset) 
+        // --- 3c. Lethal drone events (fragile high-speed impact, ground damage, body HP 0) ---
+        // Always consumed so stale events never leak into the next episode.
         {
-            FRotator CurrentRot = State.Drone->GetActorRotation();
-            float absRoll = FMath::Abs(FMath::UnwindDegrees(CurrentRot.Roll));
-            float absPitch = FMath::Abs(FMath::UnwindDegrees(CurrentRot.Pitch));
+            FName LethalReason = NAME_None;
+            if (State.Drone->ConsumeLethalEvent(LethalReason)
+                && !State.bTerminatedThisTick && !State.bRecentlyReset
+                && DroneConfig && DroneConfig->bTerminateOnLethalDroneEvents)
+            {
+                State.bTerminatedThisTick = true;
+                State.LastResetReason = FString::Printf(TEXT("DIED (%s)"), *LethalReason.ToString());
+                State.PendingReward += DroneConfig->RewardWeights.CrashPenalty;
+                if (bIsTraining) { State.CurrentCompletion = ELearningAgentsCompletion::Termination; }
+                else { ResetAgent(State.AgentId, State.LastResetReason); continue; }
+            }
+        }
 
-            bool bIsFlipped = (absRoll > 80.f || absPitch > 80.f);
+        // --- 4. Crash / Impact Penalty Logic ---
+        if (!State.bTerminatedThisTick && !State.bRecentlyReset)
+        {
+            const bool bIsFlipped = GetTiltFromVerticalDeg(State.Drone) > 80.f;
 
             if (bIsFlipped)
             {
@@ -992,9 +1137,9 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             FVector activeTarget = State.EpisodeTarget;
 
             float distToTarget = FVector::Dist(State.Drone->GetActorLocation(), activeTarget);
-            
-            FRotator CurrentRot = State.Drone->GetActorRotation();
-            bool bIsFlipped = (FMath::Abs(FMath::UnwindDegrees(CurrentRot.Roll)) > 70.f || FMath::Abs(FMath::UnwindDegrees(CurrentRot.Pitch)) > 70.f);
+            const float SuccessRadiusCm = DroneConfig ? FMath::Max(DroneConfig->JackpotSuccessRadiusCm, 50.f) : 200.f;
+
+            const bool bIsFlipped = GetTiltFromVerticalDeg(State.Drone) > 70.f;
 
             float SuccessYawError = 0.f; // degrees — 0 means perfectly aligned
             const FVector SuccessLookDir = ResolveDesiredLookDir2D(State.Drone, State, &SuccessYawError);
@@ -1021,60 +1166,54 @@ void ADroneTrainingManager::Tick(float DeltaTime)
 
             const float SuccessYawThresholdStrict = DroneConfig ? DroneConfig->JackpotYawThresholdStrictDeg : 20.f;
             const float SuccessYawThresholdLoose  = DroneConfig ? DroneConfig->JackpotYawThresholdLooseDeg : 30.f;
-            float SuccessYawThreshold = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+            float SuccessYawThreshold = (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly)
                 ? SuccessYawThresholdLoose : SuccessYawThresholdStrict;
 
             // bHasCorrectYaw: always true when no LookAt exists, or for Phase1_PositionOnly
             // where yaw is irrelevant — position only.
             // Phase 1 ignores yaw for success; later phases require bounded yaw error.
-            bool bHasCorrectYaw = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+            bool bHasCorrectYaw = (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly)
                 ? true
                 : (bHasCorrectYawInput && (YawErrForJackpotGate <= SuccessYawThreshold));
 
-            // Success zone: drone must be within 200 cm of target.
-            if (distToTarget < 200.f)
+            // Success zone: drone must be within JackpotSuccessRadiusCm of target (same radius the reward uses).
+            if (distToTarget < SuccessRadiusCm)
             {
                 if (!bIsFlipped)
                 {
-                    // Eradicate the circling exploit: Drone MUST actively brake and stabilize
-                    // beneath a speed threshold scaled with the active limit AND have correct yaw.
-                    float ActiveLimitForJackpot = DroneConfig ? DroneConfig->MaxAllowedSpeed : 2000.f;
-                    if (State.EpisodeSpeedLimit > 1.f)
-                    {
-                        ActiveLimitForJackpot = State.EpisodeSpeedLimit;
-                    }
-                    const float SpeedThreshold = DroneConfig
-                        ? FMath::Min(DroneConfig->JackpotSpeedThresholdMaxCm,
-                            ActiveLimitForJackpot * DroneConfig->JackpotSpeedLimitFraction)
-                        : 250.f;
+                    // Drone MUST brake and stabilize (speed measured RELATIVE to the target so moving targets
+                    // can be tracked) AND hold the correct yaw for the full hold time.
+                    const float SpeedThreshold = GetSuccessSpeedThresholdCmSec(DroneConfig, State);
+                    const float RelativeSpeed = (State.Drone->GetVelocity() - State.EpisodeTargetVelocity).Size();
 
-                    if (State.Drone->GetVelocity().Size() < SpeedThreshold && bHasCorrectYaw)
+                    if (RelativeSpeed < SpeedThreshold && bHasCorrectYaw)
                     {
-                        // SUCCESS BONUSES:
-                        // (insideBonus removed: rely entirely on hoverStabilizationReward to prevent infinite wobble-farming)
                         State.TimeInTargetRadius += DeltaTime;
-                        
-                        float RequiredSuccessTime = DroneConfig ? DroneConfig->JackpotRequiredHoldSeconds : 2.0f;
 
-                        // Jackpot gate: bHasCorrectYaw is redundant here (timer only ticks when true)
-                        // but is kept explicit as a safety net against floating-point edge cases.
-                        if (State.TimeInTargetRadius > RequiredSuccessTime && bHasCorrectYaw)
+                        const float RequiredSuccessTime = DroneConfig ? DroneConfig->JackpotRequiredHoldSeconds : 2.0f;
+                        if (State.TimeInTargetRadius > RequiredSuccessTime)
                         {
-                            const bool bPhase4MovingLookAt = (CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking);
-                            const float JackpotCooldown = (DroneConfig && bPhase4MovingLookAt)
+                            // Continuous episodes (moving look-at, moving target) keep running and pay the jackpot at most
+                            // once per cooldown; Phase 5 re-targets; everything else terminates with SUCCESS.
+                            const bool bContinuousEpisode = (EpisodePhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
+                                || (State.bMovingTargetEpisode && EpisodePhase != EDroneTrainingPhase::Phase5_ContinuousPatrol);
+                            const float JackpotCooldown = (DroneConfig && bContinuousEpisode)
                                 ? FMath::Max(DroneConfig->PositionJackpotCooldownSec, 0.f)
                                 : 0.f;
-                            const bool bJackpotOnCooldown = bPhase4MovingLookAt
+                            const bool bJackpotOnCooldown = bContinuousEpisode
+                                && State.JackpotsThisEpisode > 0
                                 && (State.TimeSinceLastPositionJackpot < JackpotCooldown);
 
                             if (!bJackpotOnCooldown)
                             {
                                 State.PendingReward += DroneConfig
                                     ? DroneConfig->RewardWeights.SuccessJackpotReward
-                                    : 150.f;
+                                    : 50.f;
+                                State.JackpotsThisEpisode++;
+                                State.TimeSinceLastPositionJackpot = 0.f;
 
                                 if (DroneConfig && DroneConfig->RewardWeights.TimeEfficiencyRewardScale > 0.f
-                                    && !bPhase4MovingLookAt)
+                                    && !bContinuousEpisode)
                                 {
                                     const float MaxEpTime = FMath::Max(DroneConfig->MaxEpisodeTime, 1.f);
                                     const float TimeRatio = FMath::Clamp(State.TimeInEpisode / MaxEpTime, 0.f, 1.f);
@@ -1082,34 +1221,15 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                                     State.PendingReward += EfficiencyBonus;
                                 }
 
-                                if (bPhase4MovingLookAt)
+                                if (bContinuousEpisode)
                                 {
                                     State.TimeInTargetRadius = 0.f;
-                                    State.TimeSinceLastPositionJackpot = 0.f;
                                 }
-                                else if (CurrentTrainingPhase == EDroneTrainingPhase::Phase5_ContinuousPatrol)
+                                else if (EpisodePhase == EDroneTrainingPhase::Phase5_ContinuousPatrol)
                                 {
                                     State.TimeInTargetRadius = 0.f;
                                     State.TimeSinceLastWaypoint = 0.f;
-
-                                    float RT = FMath::RandRange(MinTargetRadius, MaxTargetRadius);
-                                    float ThetaT = FMath::RandRange(0.f, 2.f * PI);
-                                    FVector targetOffset(FMath::Cos(ThetaT), FMath::Sin(ThetaT), 0.f);
-
-                                    float RT2 = FMath::RandRange(MinTargetRadius, MaxTargetRadius);
-                                    float ThetaT2 = FMath::RandRange(0.f, 2.f * PI);
-                                    FVector targetOffset2(FMath::Cos(ThetaT2), FMath::Sin(ThetaT2), 0.f);
-
-                                    FVector NewLookAnchor = State.Drone->GetActorLocation() + (targetOffset * RT);
-                                    NewLookAnchor.Z += FMath::RandRange(-800.f, 500.f);
-                                    State.EpisodeTarget = NewLookAnchor + (targetOffset2 * RT2);
-                                    State.EpisodeTarget.Z += FMath::RandRange(-800.f, 500.f);
-                                    const float LookPastDistance = DroneConfig ? DroneConfig->LookPastTargetDistance : 1000.f;
-                                    State.EpisodeLookAtTarget = ResolveLookPastTarget(State.Drone->GetActorLocation(), State.EpisodeTarget, LookPastDistance);
-
-                                    State.PreviousDistanceToTarget = FVector::Dist(State.Drone->GetActorLocation(), State.EpisodeTarget);
-                                    State.Drone->SetCommanderLookAtVector(State.EpisodeLookAtTarget);
-                                    State.Drone->SetCommanderTargetLocation(State.EpisodeTarget);
+                                    JumpTarget(State); // also resets progress trackers (prevents a false NO_PROGRESS)
                                 }
                                 else
                                 {
@@ -1142,7 +1262,7 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                 State.TimeInTargetRadius = 0.f;
             }
 
-            if (distToTarget >= 200.f)
+            if (distToTarget >= SuccessRadiusCm)
             {
                 State.SmoothedJackpotYawErrorDeg = -1.f;
             }
@@ -1155,7 +1275,8 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             if (bDrawDebugTarget) 
             {
                 float DistToDebugTarget = FVector::Dist(State.Drone->GetActorLocation(), DebugTarget);
-                FColor TargetColor = (DistToDebugTarget < 200.f) ? FColor::Orange : FColor::Green;
+                const float DebugSuccessRadius = DroneConfig ? FMath::Max(DroneConfig->JackpotSuccessRadiusCm, 50.f) : 200.f;
+                FColor TargetColor = (DistToDebugTarget < DebugSuccessRadius) ? FColor::Orange : FColor::Green;
                 DrawDebugSphere(GetWorld(), DebugTarget, 70.f, 12, TargetColor, false, 0.05f);
             }
             if (bDrawDebugSpawn) DrawDebugSphere(GetWorld(), State.SpawnLocation, 70.f, 12, FColor::Blue, false, 0.05f);
@@ -1183,11 +1304,22 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         // the very final exact Discrete payout BEFORE the Trainer terminates their episode on this tick!
         ComputeReward(ElapsedRLTime);
 
+        // Target / look-at velocity estimates for this step's observations (same method as ADroneGameplayManager).
+        UpdateObservedTargetVelocities(ElapsedRLTime);
+
         if (bIsTraining && PPOTrainer && TrainingEnvironment)
         {
             FLearningAgentsPPOTrainingSettings TrainingSettings;
             if (bUseGPUTraining) { TrainingSettings.Device = ELearningAgentsTrainingDevice::GPU; }
             else { TrainingSettings.Device = ELearningAgentsTrainingDevice::CPU; }
+
+            TrainingSettings.DiscountFactor = DiscountFactor;
+            TrainingSettings.GaeLambda = GaeLambda;
+            TrainingSettings.LearningRatePolicy = LearningRatePolicy;
+            TrainingSettings.LearningRateCritic = LearningRateCritic;
+            TrainingSettings.ActionEntropyWeight = ActionEntropyWeight;
+            TrainingSettings.bUseGradNormMaxClipping = bUseGradNormMaxClipping;
+            TrainingSettings.GradNormMax = GradNormMax;
 
             // Enable PyTorch-side ONNX snapshots as a secondary backup layer.
             // UE 5.7 removed SnapshotDirectory from FLearningAgentsPPOTrainingSettings —
@@ -1215,6 +1347,19 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             // timer from accumulating even when the drone is inside the target zone.
             Policy->RunInference(0.0f);
         }
+
+        // Snapshot velocity right after observations were gathered so the next step's acceleration
+        // observation spans exactly one decision interval (mirrors ADroneGameplayManager::Tick).
+        for (FDroneTrainingState& State : ActiveDrones)
+        {
+            if (State.Drone)
+            {
+                if (UPrimitiveComponent* PC = State.Drone->GetPhysicsBody())
+                {
+                    State.PreviousVelocity = PC->GetPhysicsLinearVelocity();
+                }
+            }
+        }
     }
 
     TelemetryPrintTimer += DeltaTime;
@@ -1228,16 +1373,15 @@ void ADroneTrainingManager::Tick(float DeltaTime)
         float AvgTargetTerm = 0.f;
         float AvgHoverTerm = 0.f;
         float AvgSpinTerm = 0.f;
-        float AvgSensorTerm = 0.f;
+        float AvgFacingTerm = 0.f;
         float AvgTiltDeg = 0.f;
         float AvgYawErrorDeg = 0.f;
         float AvgActionEffort = 0.f;
         float AvgActionDelta = 0.f;
         float AvgRecoverySignal = 0.f;
-        float AvgOrientationJitter = 0.f;
-        float AvgHeadingDriftPenalty = 0.f;
-        float AvgSpeedDeficitPenalty = 0.f;
         float AvgOverspeedPenalty = 0.f;
+        float AvgVelocityTracking = 0.f;
+        int32 ReplayAgents = 0;
         float AvgDesiredThrottle = 0.f;
         float AvgCurrentThrottle = 0.f;
         float AvgDesiredGimbal = 0.f;
@@ -1254,16 +1398,15 @@ void ADroneTrainingManager::Tick(float DeltaTime)
                 AvgTargetTerm += State.LastTargetTerm;
                 AvgHoverTerm += State.LastHoverTerm;
                 AvgSpinTerm += State.LastSpinTerm;
-                AvgSensorTerm += State.LastSensorTerm;
+                AvgFacingTerm += State.LastFacingTerm;
                 AvgTiltDeg += State.LastTiltDeg;
                 AvgYawErrorDeg += State.LastYawErrorDeg;
                 AvgActionEffort += State.LastActionEffort;
                 AvgActionDelta += State.LastActionDelta;
                 AvgRecoverySignal += State.LastRecoverySignal;
-                AvgOrientationJitter += State.LastOrientationJitter;
-                AvgHeadingDriftPenalty += State.LastHeadingDriftPenalty;
-                AvgSpeedDeficitPenalty += State.LastSpeedDeficitPenalty;
                 AvgOverspeedPenalty += State.LastOverspeedPenalty;
+                AvgVelocityTracking += State.LastVelocityTrackingScore;
+                ReplayAgents += (State.EpisodePhase != CurrentTrainingPhase) ? 1 : 0;
                 if (State.Drone->MovementComp)
                 {
                     AvgDesiredThrottle += State.Drone->MovementComp->GetAverageAbsDesiredThrottle();
@@ -1284,34 +1427,29 @@ void ADroneTrainingManager::Tick(float DeltaTime)
             AvgTargetTerm /= (float)ValidDrones;
             AvgHoverTerm /= (float)ValidDrones;
             AvgSpinTerm /= (float)ValidDrones;
-            AvgSensorTerm /= (float)ValidDrones;
+            AvgFacingTerm /= (float)ValidDrones;
             AvgTiltDeg /= (float)ValidDrones;
             AvgYawErrorDeg /= (float)ValidDrones;
             AvgActionEffort /= (float)ValidDrones;
             AvgActionDelta /= (float)ValidDrones;
             AvgRecoverySignal /= (float)ValidDrones;
-            AvgOrientationJitter /= (float)ValidDrones;
-            AvgHeadingDriftPenalty /= (float)ValidDrones;
-            AvgSpeedDeficitPenalty /= (float)ValidDrones;
             AvgOverspeedPenalty /= (float)ValidDrones;
+            AvgVelocityTracking /= (float)ValidDrones;
             AvgDesiredThrottle /= (float)ValidDrones;
             AvgCurrentThrottle /= (float)ValidDrones;
             AvgDesiredGimbal /= (float)ValidDrones;
             AvgCurrentGimbal /= (float)ValidDrones;
             AvgDesiredPitchGimbal /= (float)ValidDrones;
             AvgCurrentPitchGimbal /= (float)ValidDrones;
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] AvgReward=%.2f Curriculum=%d Progress=%.1fcm/s YawRate=%.1fdeg/s YawErr=%.1fdeg Tilt=%.1fdeg Effort=%.3f Delta=%.3f Recovery=%.2f Target=%.3f Hover=%.3f Spin=%.3f Sensor=%.3f"),
-                ActiveAvg, (int32)CurrentTrainingPhase + 1, AvgProgressPerSec, AvgYawRateDegPerSec, AvgYawErrorDeg, AvgTiltDeg, AvgActionEffort, AvgActionDelta, AvgRecoverySignal, AvgTargetTerm, AvgHoverTerm, AvgSpinTerm, AvgSensorTerm);
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] OrientationJitter=%.4f (weight=%.3f)"),
-                AvgOrientationJitter, DroneConfig ? DroneConfig->RewardWeights.OrientationJitterPenaltyFactor : 0.f);
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] HeadingDrift=%.4f (weight=%.3f)"),
-                AvgHeadingDriftPenalty, DroneConfig ? DroneConfig->RewardWeights.HeadingDriftPenaltyFactor : 0.f);
+            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] Phase=%d (replay agents %d/%d) AvgEpReward=%.2f RollingSuccess=%.0f%% PhaseSuccess=%.0f%% (n=%d) Episodes=%d"),
+                (int32)CurrentTrainingPhase + 1, ReplayAgents, ValidDrones, ActiveAvg,
+                GetRollingSuccessRate() * 100.f, GetPhaseRollingSuccessRate() * 100.f, PhaseRollingSuccesses.Num(), TotalCompletedEpisodes);
+            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] Progress=%.1fcm/s VelTrack=%.2f YawRate=%.1fdeg/s YawErr=%.1fdeg Tilt=%.1fdeg Effort=%.3f ActDelta=%.3f Recovery=%.3f Overspeed=%.3f"),
+                AvgProgressPerSec, AvgVelocityTracking, AvgYawRateDegPerSec, AvgYawErrorDeg, AvgTiltDeg, AvgActionEffort, AvgActionDelta, AvgRecoverySignal, AvgOverspeedPenalty);
+            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] StepTerms Target=%.4f Hover=%.4f Facing=%.4f Stability=%.4f"),
+                AvgTargetTerm, AvgHoverTerm, AvgFacingTerm, AvgSpinTerm);
             UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] Actuator AvgAbs DesiredThrottle=%.3f CurrentThrottle=%.3f DesiredYawGimb=%.3f CurrentYawGimb=%.3f DesiredPitchGimb=%.3f CurrentPitchGimb=%.3f"),
                 AvgDesiredThrottle, AvgCurrentThrottle, AvgDesiredGimbal, AvgCurrentGimbal, AvgDesiredPitchGimbal, AvgCurrentPitchGimbal);
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] SpeedDeficitPenalty=%.4f (weight=%.3f)"),
-                AvgSpeedDeficitPenalty, DroneConfig ? DroneConfig->RewardWeights.SpeedDeficitPenaltyFactor : 0.f);
-            UE_LOG(LogTemp, Warning, TEXT("[Drone AI Telemetry] OverspeedPenalty=%.4f (weight=%.3f)"),
-                AvgOverspeedPenalty, DroneConfig ? DroneConfig->RewardWeights.OverspeedSoftPenaltyFactor : 0.f);
 
             if (Interactor)
             {
@@ -1440,8 +1578,20 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
 
             if (!Reason.Equals(TEXT("INITIAL SPAWN"), ESearchCase::CaseSensitive))
             {
+                // Success = terminal SUCCESS, or a continuous episode (moving look-at / moving target / patrol)
+                // that collected at least one jackpot and survived to the time limit.
+                const bool bEpisodeSuccess = FinalReason.Equals(TEXT("SUCCESS"), ESearchCase::CaseSensitive)
+                    || (State.JackpotsThisEpisode > 0 && FinalReason.Equals(TEXT("TIMEOUT"), ESearchCase::CaseSensitive));
+
                 RollingEpisodeRewards.Add(State.EpisodeReward);
-                RollingEpisodeSuccesses.Add(FinalReason.Equals(TEXT("SUCCESS"), ESearchCase::CaseSensitive) ? 1 : 0);
+                RollingEpisodeSuccesses.Add(bEpisodeSuccess ? 1 : 0);
+
+                // Forced truncations say nothing about skill; keep them out of the promotion window.
+                if (!FinalReason.Equals(TEXT("OBSTACLE RESPAWN SYNC"), ESearchCase::CaseSensitive)
+                    && !FinalReason.Equals(TEXT("UNRECOVERABLE_THRUSTER_LOSS"), ESearchCase::CaseSensitive))
+                {
+                    RecordEpisodeOutcomeForCurriculum(State, bEpisodeSuccess);
+                }
                 if (RollingEpisodeRewards.Num() > RollingWindowCapacity)
                 {
                     RollingEpisodeRewards.RemoveAt(0);
@@ -1494,12 +1644,10 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             State.TimeWithoutProgress = 0.f;
             State.BestDistanceToTarget = BIG_NUMBER;
             State.BestAbsZErrorCm = -1.f;
-            State.PreviousAbsZErrorCm = -1.f;
             State.LastAbsZErrorCm = 0.f;
             State.LastXYDistToTargetCm = 0.f;
             State.Last3DDistToTargetCm = 0.f;
             State.bEpisodeStartedWithDetach = false;
-            State.LastAltitudeProgressReward = 0.f;
             State.bRecentlyReset = true;
             State.bCrashed = false;
             State.CurrentCompletion = ELearningAgentsCompletion::Running;
@@ -1510,26 +1658,32 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             State.LastTargetTerm = 0.f;
             State.LastHoverTerm = 0.f;
             State.LastSpinTerm = 0.f;
-            State.LastSensorTerm = 0.f;
+            State.LastFacingTerm = 0.f;
             State.LastTiltDeg = 0.f;
             State.LastYawErrorDeg = 0.f;
             State.LastActionEffort = 0.f;
             State.LastActionDelta = 0.f;
             State.LastRecoverySignal = 0.f;
-            State.LastOrientationJitter = 0.f;
-            State.LastHeadingDriftPenalty = 0.f;
-            State.LastSpeedDeficitPenalty = 0.f;
             State.LastOverspeedPenalty = 0.f;
-            State.LastSpeedTrackingReward = 0.f;
-            State.LastTiltExcessPenalty = 0.f;
-            State.LastAltitudeProgressReward = 0.f;
+            State.LastVelocityTrackingScore = 0.f;
             State.SmoothedJackpotYawErrorDeg = -1.f;
-            {
-                const FRotator R = State.Drone ? State.Drone->GetActorRotation() : FRotator::ZeroRotator;
-                State.PreviousSinPitch = FMath::Sin(FMath::DegreesToRadians(R.Pitch));
-                State.PreviousSinRoll = FMath::Sin(FMath::DegreesToRadians(R.Roll));
-                State.PreviousYawDeg = R.Yaw;
-            }
+            State.JackpotsThisEpisode = 0;
+            State.TimeSinceLastPositionJackpot = 0.f;
+            State.ObsTargetVelocity = FVector::ZeroVector;
+            State.ObsLookAtVelocity = FVector::ZeroVector;
+            State.bHasPrevObsTargets = false;
+            State.bMovingTargetEpisode = false;
+            State.EpisodeTargetVelocity = FVector::ZeroVector;
+            State.DesiredTargetVelocity = FVector::ZeroVector;
+            State.TimeUntilTargetVelocityChange = 0.f;
+            State.bTargetJumpsEnabled = false;
+            State.TimeUntilTargetJump = 0.f;
+            State.EpisodeLookAtVelocity = FVector::ZeroVector;
+
+            // Pick this episode's curriculum phase (current, or a replay of an earlier one).
+            State.EpisodePhase = SampleEpisodePhase();
+            const EDroneTrainingPhase EpisodePhase = State.EpisodePhase;
+
             State.LastResetReason = "None";
             State.ActiveDisturbanceType = NAME_None;
             State.DisturbanceTimestampSec = -1.f;
@@ -1539,6 +1693,10 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             State.bDisturbanceActive = false;
             State.bRecoveredFromDisturbance = false;
             State.bHoverFeasibleAfterFailure = true;
+            // Start-detached episodes are picked up as a new loss on the first tick (count goes 0 -> 1),
+            // which opens their recovery window at t ~ 0.
+            State.ThrusterLossTimeSec = -1.f;
+            State.LastLostThrusterCount = 0;
 
             const float InitialTrim = (State.Drone && State.Drone->MovementComp)
                 ? State.Drone->MovementComp->ComputeHoverTrimThrottle()
@@ -1579,10 +1737,10 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             // Phase 1/2: allow drone to spawn noticeably higher (biased upward) so descending
             //   to below-altitude targets is a common, meaningful experience.
             float SpawnZOffset = 0.f;
-            if (CurrentTrainingPhase == EDroneTrainingPhase::Phase3_FullDecoupling)
+            if (EpisodePhase == EDroneTrainingPhase::Phase3_FullDecoupling)
                 SpawnZOffset = FMath::RandRange(-600.f, 600.f);
-            else if (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly
-                  || CurrentTrainingPhase == EDroneTrainingPhase::Phase2_FixedYaw)
+            else if (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly
+                  || EpisodePhase == EDroneTrainingPhase::Phase2_FixedYaw)
                 SpawnZOffset = FMath::RandRange(-100.f, 400.f); // biased upward: more room to descend
             FVector Offset(R * FMath::Cos(Theta), R * FMath::Sin(Theta), SpawnZOffset);
 
@@ -1590,7 +1748,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             // location (the blue sphere) generated during initialization. Randomly offsetting 
             // the spawn point here will throw it off the NavMesh and into walls.
             // ADDED: Give it a slight aerial lift so it doesn't instantly trigger the Floor Scraping > 0.9 penalty!
-            if (CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor)
+            if (EpisodePhase == EDroneTrainingPhase::Phase6_NavMeshCorridor)
             {
                 Offset = FVector(0.f, 0.f, 200.f); 
             }
@@ -1607,14 +1765,14 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 // stabilisation; random speed limits cause the soft-brake to destabilise a
                 // fresh network and destabilize before the drone reaches the target zone.
                 State.EpisodeSpeedLimit = 0.f;
-                const bool bSpeedLimitPhase = (CurrentTrainingPhase != EDroneTrainingPhase::Phase1_PositionOnly);
+                const bool bSpeedLimitPhase = (EpisodePhase != EDroneTrainingPhase::Phase1_PositionOnly);
                 if (bSpeedLimitPhase && DroneConfig && DroneConfig->MinTrainingSpeedLimit > 0.f && DroneConfig->MaxAllowedSpeed > DroneConfig->MinTrainingSpeedLimit)
                 {
                     // 30% chance: unconstrained episode  |  70% chance: random limit in [Min, Max]
                     if (FMath::FRand() < 0.70f)
                     {
                         float SampleMax = DroneConfig->MaxAllowedSpeed;
-                        if (CurrentTrainingPhase == EDroneTrainingPhase::Phase2_FixedYaw)
+                        if (EpisodePhase == EDroneTrainingPhase::Phase2_FixedYaw)
                         {
                             SampleMax = FMath::Min(SampleMax, GetPhase2MaxSampledSpeedLimitCm(DroneConfig));
                         }
@@ -1625,11 +1783,12 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                     // else: leave at 0 — observations will be {0, 0}, NN learns "no limit" context
                 }
 
-                const bool bCalmPhase1 = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+                const bool bCalmPhase1 = (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly)
                     && (!DroneConfig || DroneConfig->bEnforceCalmPhase1Baseline);
                 const float MaxCalmTilt = DroneConfig ? DroneConfig->BaselinePhase1MaxSpawnTiltDeg : 5.f;
+                // Regular spawn tilt stays moderate even with a generous MaxAllowedTiltDeg (recovery spawns go higher).
                 const float SpawnTiltMax = DroneConfig
-                    ? FMath::Max(DroneConfig->MaxAllowedTiltDeg - 5.f, 15.f)
+                    ? FMath::Clamp(DroneConfig->MaxAllowedTiltDeg - 5.f, 15.f, 40.f)
                     : 30.f;
                 auto GetBiModalRandomTilt = [SpawnTiltMax]() -> float {
                     const float Magnitude = FMath::RandRange(15.f, SpawnTiltMax);
@@ -1639,13 +1798,48 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 const float RandomPitch = bCalmPhase1 ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : GetBiModalRandomTilt();
                 const float RandomRoll  = bCalmPhase1 ? FMath::RandRange(-MaxCalmTilt, MaxCalmTilt) : GetBiModalRandomTilt();
                 const float RandomYaw   = FMath::RandRange(0.f, 360.f);
-                const FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
+                FRotator SpawnRotation(RandomPitch, RandomYaw, RandomRoll);
+
+                // Recovery spawn: large bounded total tilt about a random horizontal axis + random spin.
+                const bool bRecoverySpawn = !bCalmPhase1 && DroneConfig
+                    && AreDisturbancesActiveForPhase(EpisodePhase)
+                    && FMath::FRand() < DroneConfig->RecoverySpawnChance;
+                FVector SpawnAngularVelocityDeg = FVector::ZeroVector;
+                if (bRecoverySpawn)
+                {
+                    const float TiltRad = FMath::DegreesToRadians(FMath::FRandRange(0.f, DroneConfig->RecoverySpawnMaxTiltDeg));
+                    const FQuat YawQuat(FVector::UpVector, FMath::DegreesToRadians(RandomYaw));
+                    const FQuat TiltQuat(RandomHorizontalUnitVector(), TiltRad);
+                    SpawnRotation = (TiltQuat * YawQuat).Rotator();
+                    SpawnAngularVelocityDeg = FMath::VRand() * FMath::FRandRange(0.f, DroneConfig->RecoverySpawnMaxAngularVelocityDegPerSec);
+                }
 
                 State.Drone->SetActorLocationAndRotation(State.SpawnLocation + Offset, SpawnRotation, false, nullptr, ETeleportType::TeleportPhysics);
                 if (UPrimitiveComponent* PhysComp = State.Drone->GetPhysicsBody())
                 {
+                    // Domain randomization: hull mass +-MassRandomizationFraction (training only). Hover trim below
+                    // is computed AFTER this so the residual action contract stays centred on the true trim.
+                    if (bIsTraining && DroneConfig && DroneConfig->MassRandomizationFraction > 0.f
+                        && DroneConfig->PhysicsProfile.bOverrideHullMassProperties)
+                    {
+                        const float Frac = FMath::FRandRange(-DroneConfig->MassRandomizationFraction, DroneConfig->MassRandomizationFraction);
+                        PhysComp->SetMassOverrideInKg(NAME_None, FMath::Max(DroneConfig->PhysicsProfile.HullMassKg * (1.f + Frac), 0.1f), true);
+                    }
+
                     PhysComp->SetPhysicsLinearVelocity(bCalmPhase1 ? FVector::ZeroVector : FVector(0.f, 0.f, -50.f));
-                    PhysComp->SetPhysicsAngularVelocityInDegrees(FVector::ZeroVector);
+                    PhysComp->SetPhysicsAngularVelocityInDegrees(SpawnAngularVelocityDeg);
+                    // Acceleration observation must not see a fake spike from the teleport.
+                    State.PreviousVelocity = PhysComp->GetPhysicsLinearVelocity();
+                }
+
+                if (bRecoverySpawn)
+                {
+                    State.bDisturbanceActive = true;
+                    State.bRecoveredFromDisturbance = false;
+                    State.ActiveDisturbanceType = TEXT("RecoverySpawn");
+                    State.DisturbanceTimestampSec = 0.f;
+                    State.TimeInStableRecoveryEnvelopeSec = 0.f;
+                    State.RecoveryDurationSec = -1.f;
                 }
 
                 // Forcefully silence BT on training drones — navigation/look-at come from Episode* state only.
@@ -1660,6 +1854,9 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 if (State.Drone->MovementComp)
                 {
                     State.Drone->MovementComp->ResetMovementState();
+                    // Body health is not part of the movement reset; without this it drains across episodes until
+                    // body "death" detaches all four thrusters on every later hit.
+                    State.Drone->ResetBodyHealth();
                     const float ResetTrim = State.Drone->MovementComp->ComputeHoverTrimThrottle(&State.bHoverFeasibleAfterFailure);
                     State.PreviousAction = FDroneControlContract::GetNeutralPreviousActionArray(ResetTrim, UseHoverTrimResidualActionsForControl());
                     State.CurrentAction = State.PreviousAction;
@@ -1668,10 +1865,11 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 }
 
                 // Optional curriculum: start some episodes with a detached thruster (disabled in calm Phase 1).
-                const bool bPhase1 = (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly);
+                const bool bPhase1 = (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly);
                 const bool bAllowStartDetach = DroneConfig
                     && DroneConfig->StartWithDetachedThrusterChance > 0.f
-                    && (!bPhase1 || (DroneConfig->bAllowStartDetachInPhase1 && !DroneConfig->bEnforceCalmPhase1Baseline));
+                    && (AreDisturbancesActiveForPhase(EpisodePhase)
+                        || (bPhase1 && DroneConfig->bAllowStartDetachInPhase1 && !DroneConfig->bEnforceCalmPhase1Baseline));
 
                 State.bEpisodeStartedWithDetach = false;
                 if (bAllowStartDetach && FMath::FRand() < DroneConfig->StartWithDetachedThrusterChance && State.Drone->MovementComp)
@@ -1712,9 +1910,9 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             }
 
             // Episode look-at flag: off in Phase 1 until optional roll (below); on for Phase 2+.
-            State.bUseEpisodeLookAt = (CurrentTrainingPhase != EDroneTrainingPhase::Phase1_PositionOnly);
+            State.bUseEpisodeLookAt = (EpisodePhase != EDroneTrainingPhase::Phase1_PositionOnly);
             
-            switch (CurrentTrainingPhase)
+            switch (EpisodePhase)
             {
                 case EDroneTrainingPhase::Phase1_PositionOnly:
                     break;
@@ -1764,7 +1962,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             float ThetaT = FMath::RandRange(0.f, 2.f * PI);
             FVector targetOffset(FMath::Cos(ThetaT), FMath::Sin(ThetaT), 0.f);
             
-            if (CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor)
+            if (EpisodePhase == EDroneTrainingPhase::Phase6_NavMeshCorridor)
             {
                 // Phase 5: generate a validated NavMesh path from this spawn location.
                 // The waypoints replace EpisodeTarget / EpisodeLookAtTarget coordinates.
@@ -1799,7 +1997,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 State.NavInterpolatedTarget     = State.Drone ? State.Drone->GetActorLocation() : State.SpawnLocation;
                 State.bNavHasInterpolatedTarget = true;
             }
-            else if (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly)
+            else if (EpisodePhase == EDroneTrainingPhase::Phase1_PositionOnly)
             {
                 State.EpisodeTarget = State.SpawnLocation + Offset + targetOffset * RT;
                 // Phase 1 now includes meaningful vertical range so the drone builds
@@ -1817,8 +2015,8 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 // Orbit Curriculum: Movement Target strictly orbits the designated LookAt Target
                 State.EpisodeTarget = State.EpisodeLookAtTarget + targetOffset * RT;
                 // Downward bias applied to all phases so below-drone targets are common.
-                if (CurrentTrainingPhase == EDroneTrainingPhase::Phase3_FullDecoupling
-                    || CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
+                if (EpisodePhase == EDroneTrainingPhase::Phase3_FullDecoupling
+                    || EpisodePhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
                 {
                     State.EpisodeTarget.Z += FMath::RandRange(-1800.f, 1500.f);
                 }
@@ -1835,9 +2033,9 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 State.EpisodeTarget.Z = ManagerFloorZ + MinHeightAboveManager;
             }
 
-            if (CurrentTrainingPhase != EDroneTrainingPhase::Phase6_NavMeshCorridor
-                && CurrentTrainingPhase != EDroneTrainingPhase::Phase2_FixedYaw
-                && CurrentTrainingPhase != EDroneTrainingPhase::Phase4_MovingLookAtTracking)
+            if (EpisodePhase != EDroneTrainingPhase::Phase6_NavMeshCorridor
+                && EpisodePhase != EDroneTrainingPhase::Phase2_FixedYaw
+                && EpisodePhase != EDroneTrainingPhase::Phase4_MovingLookAtTracking)
             {
                 const float LookPastDistance = DroneConfig ? DroneConfig->LookPastTargetDistance : 1000.f;
                 const FVector SpawnLocForYaw = State.SpawnLocation + Offset;
@@ -1851,7 +2049,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             // Randomly stacking the LookAt Radius and Target Radius generated spawned distances up to 3000 units.
             // If this broke the user's config "LostDistance" (e.g. 2500) limit, it triggered an instant neural net termination!
             // Phase 5 is exempt — waypoints are already range-bounded by NavDestinationRadius.
-            if (CurrentTrainingPhase != EDroneTrainingPhase::Phase6_NavMeshCorridor)
+            if (EpisodePhase != EDroneTrainingPhase::Phase6_NavMeshCorridor)
             {
                 float InitialDist = FVector::Dist(State.SpawnLocation + Offset, State.EpisodeTarget);
                 float SafeMaxDist = DroneConfig ? DroneConfig->LostDistance * 0.9f : 2000.f;
@@ -1870,7 +2068,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
             {
                 State.Drone->SetCommanderTargetLocation(State.EpisodeTarget);
 
-                if (CurrentTrainingPhase != EDroneTrainingPhase::Phase1_PositionOnly)
+                if (EpisodePhase != EDroneTrainingPhase::Phase1_PositionOnly)
                 {
                     State.Drone->SetCommanderLookAtVector(State.EpisodeLookAtTarget);
                 }
@@ -1890,7 +2088,7 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 }
             }
 
-            if (CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
+            if (EpisodePhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking)
             {
                 const float MoveSpeed = DroneConfig ? DroneConfig->LookAtMoveSpeedCmSec : 450.f;
                 const float RetargetInterval = DroneConfig ? DroneConfig->LookAtRetargetIntervalSec : 2.5f;
@@ -1903,12 +2101,24 @@ void ADroneTrainingManager::ResetAgent(int32 AgentId, FString Reason)
                 State.EpisodeLookAtVelocity = MoveDir * MoveSpeed;
                 State.TimeUntilLookAtRetarget = RetargetInterval;
                 State.TimeSinceLastPositionJackpot = 0.f;
-                State.LastLookAtTrackingTerm = 0.f;
                 if (State.Drone)
                 {
                     State.EpisodeLookAtTarget.Z = State.Drone->GetActorLocation().Z;
                     State.Drone->SetCommanderLookAtVector(State.EpisodeLookAtTarget);
                 }
+            }
+
+            // --- Moving / re-assigned targets (BT-like). Never in Phase 6 (NavMesh carrot already moves). ---
+            if (DroneConfig && EpisodePhase != EDroneTrainingPhase::Phase6_NavMeshCorridor
+                && static_cast<int32>(EpisodePhase) + 1 >= DroneConfig->MovingTargetMinPhase)
+            {
+                State.bMovingTargetEpisode = FMath::FRand() < DroneConfig->MovingTargetEpisodeChance;
+                State.TimeUntilTargetVelocityChange = 0.f; // pick a velocity on the first update
+
+                State.bTargetJumpsEnabled = FMath::FRand() < DroneConfig->TargetJumpEpisodeChance;
+                const float JumpMin = FMath::Max(DroneConfig->TargetJumpIntervalMinSec, 0.5f);
+                const float JumpMax = FMath::Max(DroneConfig->TargetJumpIntervalMaxSec, JumpMin);
+                State.TimeUntilTargetJump = FMath::FRandRange(JumpMin, JumpMax);
             }
 
             break;
@@ -1941,6 +2151,263 @@ void ADroneTrainingManager::UpdatePhase4LookAt(FDroneTrainingState& State, float
 
     State.Drone->SetCommanderLookAtVector(State.EpisodeLookAtTarget);
     State.Drone->SetCommanderTargetLocation(State.EpisodeTarget);
+}
+
+void ADroneTrainingManager::UpdateMovingTarget(FDroneTrainingState& State, float DeltaTime)
+{
+    if (!State.Drone || !DroneConfig)
+    {
+        return;
+    }
+
+    if (State.bMovingTargetEpisode)
+    {
+        State.TimeUntilTargetVelocityChange -= DeltaTime;
+        if (State.TimeUntilTargetVelocityChange <= 0.f)
+        {
+            // Keep the target catchable: never faster than 60% of the active speed ceiling.
+            const float SpeedCap = FMath::Max(0.f, FMath::Min(DroneConfig->MovingTargetMaxSpeedCmSec,
+                0.6f * GetActiveSpeedCeilingCmSec(DroneConfig, State)));
+            FVector Dir = FMath::VRand();
+            Dir.Z *= 0.3f; // mostly horizontal, like ground/air BT targets
+            Dir = Dir.GetSafeNormal();
+            State.DesiredTargetVelocity = Dir * FMath::FRandRange(0.f, SpeedCap);
+            State.TimeUntilTargetVelocityChange =
+                FMath::Max(DroneConfig->MovingTargetVelocityChangeIntervalSec, 0.25f) * FMath::FRandRange(0.5f, 1.5f);
+        }
+
+        State.EpisodeTargetVelocity = FMath::VInterpConstantTo(State.EpisodeTargetVelocity, State.DesiredTargetVelocity,
+            DeltaTime, FMath::Max(DroneConfig->MovingTargetAccelerationCmSec2, 10.f));
+
+        FVector NewTarget = State.EpisodeTarget + State.EpisodeTargetVelocity * DeltaTime;
+
+        // Horizontal leash around the agent's spawn cell: reflect outward velocity at the boundary.
+        const float Leash = FMath::Max(MaxTargetRadius * 1.5f, 500.f);
+        const FVector FromSpawnXY(NewTarget.X - State.SpawnLocation.X, NewTarget.Y - State.SpawnLocation.Y, 0.f);
+        if (FromSpawnXY.SizeSquared() > FMath::Square(Leash))
+        {
+            const FVector N = FromSpawnXY.GetSafeNormal();
+            const float Vn = FVector::DotProduct(State.EpisodeTargetVelocity, N);
+            if (Vn > 0.f) { State.EpisodeTargetVelocity -= 2.f * Vn * N; }
+            const float Dn = FVector::DotProduct(State.DesiredTargetVelocity, N);
+            if (Dn > 0.f) { State.DesiredTargetVelocity -= 2.f * Dn * N; }
+            NewTarget.X = State.SpawnLocation.X + N.X * Leash;
+            NewTarget.Y = State.SpawnLocation.Y + N.Y * Leash;
+        }
+
+        // Vertical band: same floor rule as ResetAgent (manager Z + 200), ceiling 1500 cm above spawn.
+        const float MinZ = GetActorLocation().Z + 200.f;
+        const float MaxZ = FMath::Max(State.SpawnLocation.Z + 1500.f, MinZ + 100.f);
+        if ((NewTarget.Z <= MinZ && State.EpisodeTargetVelocity.Z < 0.f) || (NewTarget.Z >= MaxZ && State.EpisodeTargetVelocity.Z > 0.f))
+        {
+            State.EpisodeTargetVelocity.Z = -State.EpisodeTargetVelocity.Z;
+            State.DesiredTargetVelocity.Z = -State.DesiredTargetVelocity.Z;
+        }
+        NewTarget.Z = FMath::Clamp(NewTarget.Z, MinZ, MaxZ);
+
+        State.EpisodeTarget = NewTarget;
+    }
+
+    if (State.bTargetJumpsEnabled)
+    {
+        State.TimeUntilTargetJump -= DeltaTime;
+        if (State.TimeUntilTargetJump <= 0.f)
+        {
+            JumpTarget(State);
+            const float JumpMin = FMath::Max(DroneConfig->TargetJumpIntervalMinSec, 0.5f);
+            const float JumpMax = FMath::Max(DroneConfig->TargetJumpIntervalMaxSec, JumpMin);
+            State.TimeUntilTargetJump = FMath::FRandRange(JumpMin, JumpMax);
+        }
+    }
+
+    State.Drone->SetCommanderTargetLocation(State.EpisodeTarget);
+}
+
+void ADroneTrainingManager::JumpTarget(FDroneTrainingState& State)
+{
+    if (!State.Drone)
+    {
+        return;
+    }
+
+    const FVector DroneLoc = State.Drone->GetActorLocation();
+    FVector NewTarget = DroneLoc + RandomHorizontalUnitVector() * FMath::FRandRange(MinTargetRadius, MaxTargetRadius);
+    NewTarget.Z += FMath::FRandRange(-800.f, 500.f);
+    NewTarget.Z = FMath::Max(NewTarget.Z, GetActorLocation().Z + 200.f);
+
+    // Keep re-assignments near the agent's own cell so agents never drift into each other's space.
+    const float Leash = FMath::Max(MaxTargetRadius * 1.5f, 500.f);
+    const FVector FromSpawnXY(NewTarget.X - State.SpawnLocation.X, NewTarget.Y - State.SpawnLocation.Y, 0.f);
+    if (FromSpawnXY.SizeSquared() > FMath::Square(Leash))
+    {
+        const FVector N = FromSpawnXY.GetSafeNormal();
+        NewTarget.X = State.SpawnLocation.X + N.X * Leash;
+        NewTarget.Y = State.SpawnLocation.Y + N.Y * Leash;
+    }
+
+    State.EpisodeTarget = NewTarget;
+    State.EpisodeTargetVelocity = FVector::ZeroVector;
+    State.DesiredTargetVelocity = FVector::ZeroVector;
+    State.TimeUntilTargetVelocityChange = 0.f;
+
+    // Phases whose look-at is "look past the target" follow the new assignment; Phase 2 (fixed north)
+    // and Phase 4 (independent moving look-at) keep their own look-at.
+    if (State.EpisodePhase != EDroneTrainingPhase::Phase2_FixedYaw
+        && State.EpisodePhase != EDroneTrainingPhase::Phase4_MovingLookAtTracking
+        && State.EpisodePhase != EDroneTrainingPhase::Phase6_NavMeshCorridor)
+    {
+        const float LookPastDistance = DroneConfig ? DroneConfig->LookPastTargetDistance : 1000.f;
+        State.EpisodeLookAtTarget = ResolveLookPastTarget(DroneLoc, NewTarget, LookPastDistance);
+        if (State.bUseEpisodeLookAt)
+        {
+            State.Drone->SetCommanderLookAtVector(State.EpisodeLookAtTarget);
+        }
+    }
+
+    // Fresh assignment: reset progress trackers so NO_PROGRESS / STUCK / success timers restart cleanly.
+    const float NewDist = FVector::Dist(DroneLoc, NewTarget);
+    State.PreviousDistanceToTarget = NewDist;
+    State.BestDistanceToTarget = NewDist;
+    State.BestAbsZErrorCm = -1.f;
+    State.TimeWithoutProgress = 0.f;
+    State.TimeAtLowSpeed = 0.f;
+    State.TimeInTargetRadius = 0.f;
+    State.SmoothedJackpotYawErrorDeg = -1.f;
+
+    State.Drone->SetCommanderTargetLocation(State.EpisodeTarget);
+}
+
+void ADroneTrainingManager::UpdateObservedTargetVelocities(float ElapsedStepSec)
+{
+    const float Dt = FMath::Max(ElapsedStepSec, KINDA_SMALL_NUMBER);
+    const float JumpThreshold = DroneConfig ? DroneConfig->TargetJumpSpeedThresholdCmSec : 2500.f;
+
+    for (FDroneTrainingState& State : ActiveDrones)
+    {
+        if (!State.Drone)
+        {
+            continue;
+        }
+
+        if (State.bHasPrevObsTargets)
+        {
+            FVector TargetVel = (State.EpisodeTarget - State.PrevObsTargetWorld) / Dt;
+            FVector LookAtVel = (State.EpisodeLookAtTarget - State.PrevObsLookAtWorld) / Dt;
+            // Teleports / re-assignments are not motion.
+            if (TargetVel.SizeSquared() > FMath::Square(JumpThreshold)) { TargetVel = FVector::ZeroVector; }
+            if (LookAtVel.SizeSquared() > FMath::Square(JumpThreshold)) { LookAtVel = FVector::ZeroVector; }
+            State.ObsTargetVelocity = TargetVel;
+            State.ObsLookAtVelocity = LookAtVel;
+        }
+        else
+        {
+            State.ObsTargetVelocity = FVector::ZeroVector;
+            State.ObsLookAtVelocity = FVector::ZeroVector;
+        }
+
+        State.PrevObsTargetWorld = State.EpisodeTarget;
+        State.PrevObsLookAtWorld = State.EpisodeLookAtTarget;
+        State.bHasPrevObsTargets = true;
+    }
+}
+
+void ADroneTrainingManager::GetTargetVelocitiesForObs(int32 AgentId, FVector& OutTargetVelocity, FVector& OutLookAtVelocity) const
+{
+    OutTargetVelocity = FVector::ZeroVector;
+    OutLookAtVelocity = FVector::ZeroVector;
+    for (const FDroneTrainingState& State : ActiveDrones)
+    {
+        if (State.AgentId == AgentId)
+        {
+            OutTargetVelocity = State.ObsTargetVelocity;
+            OutLookAtVelocity = State.ObsLookAtVelocity;
+            return;
+        }
+    }
+}
+
+float ADroneTrainingManager::GetObservationNoiseScaleForObs() const
+{
+    return (bIsTraining && DroneConfig) ? FMath::Max(DroneConfig->ObservationNoiseScale, 0.f) : 0.f;
+}
+
+bool ADroneTrainingManager::AreDisturbancesActiveForPhase(EDroneTrainingPhase Phase) const
+{
+    if (!DroneConfig)
+    {
+        return false;
+    }
+    if (Phase == EDroneTrainingPhase::Phase1_PositionOnly && DroneConfig->bEnforceCalmPhase1Baseline)
+    {
+        return false;
+    }
+    return (static_cast<int32>(Phase) + 1) >= DroneConfig->DisturbanceMinPhase;
+}
+
+EDroneTrainingPhase ADroneTrainingManager::SampleEpisodePhase() const
+{
+    const int32 CurrentIdx = static_cast<int32>(CurrentTrainingPhase);
+    // Phase 6 needs its NavMesh level layout and is never mixed; Phase 1 has nothing earlier to replay.
+    if (!bIsTraining || CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor || CurrentIdx == 0)
+    {
+        return CurrentTrainingPhase;
+    }
+    if (FMath::FRand() < PhaseReplayChance)
+    {
+        return static_cast<EDroneTrainingPhase>(FMath::RandRange(0, CurrentIdx - 1));
+    }
+    return CurrentTrainingPhase;
+}
+
+void ADroneTrainingManager::RecordEpisodeOutcomeForCurriculum(const FDroneTrainingState& State, bool bSuccess)
+{
+    if (State.EpisodePhase != CurrentTrainingPhase)
+    {
+        return; // replay episodes do not count toward promotion
+    }
+
+    PhaseRollingSuccesses.Add(bSuccess ? 1 : 0);
+    const int32 Window = FMath::Max(PromotionMinEpisodes, 50);
+    while (PhaseRollingSuccesses.Num() > Window)
+    {
+        PhaseRollingSuccesses.RemoveAt(0);
+    }
+
+    // Auto-promotion stops at Phase 5: Phase 6 requires a NavMesh corridor level, so switch to it manually.
+    if (!bIsTraining || !bAutoPromotePhase
+        || static_cast<int32>(CurrentTrainingPhase) >= static_cast<int32>(EDroneTrainingPhase::Phase5_ContinuousPatrol))
+    {
+        return;
+    }
+
+    if (PhaseRollingSuccesses.Num() >= PromotionMinEpisodes && GetPhaseRollingSuccessRate() >= PromotionSuccessRate)
+    {
+        const EDroneTrainingPhase OldPhase = CurrentTrainingPhase;
+        CurrentTrainingPhase = static_cast<EDroneTrainingPhase>(static_cast<int32>(CurrentTrainingPhase) + 1);
+        PhaseRollingSuccesses.Reset();
+
+        const FString Msg = FString::Printf(TEXT("[Curriculum] PROMOTED %s -> %s after %d episodes (success >= %.0f%%)"),
+            *GetPhaseDisplayName(OldPhase), *GetPhaseDisplayName(CurrentTrainingPhase), TotalCompletedEpisodes, PromotionSuccessRate * 100.f);
+        UE_LOG(LogTemp, Warning, TEXT("%s"), *Msg);
+        if (GEngine)
+        {
+            GEngine->AddOnScreenDebugMessage(-1, 10.f, FColor::Cyan, Msg);
+        }
+    }
+}
+
+float ADroneTrainingManager::GetPhaseRollingSuccessRate() const
+{
+    if (PhaseRollingSuccesses.IsEmpty())
+    {
+        return 0.f;
+    }
+    int32 Hits = 0;
+    for (uint8 S : PhaseRollingSuccesses)
+    {
+        Hits += S;
+    }
+    return static_cast<float>(Hits) / static_cast<float>(PhaseRollingSuccesses.Num());
 }
 
 void ADroneTrainingManager::StoreAgentAction(int32 AgentId, const TArray<float>& Action)
@@ -2364,799 +2831,220 @@ void ADroneTrainingManager::ComputeReward(float RLDeltaTime)
     if (!DroneConfig) return;
     const FRewardWeights& W = DroneConfig->RewardWeights;
 
-    // CRITICAL FIX: The Python subprocess blocks the Game Thread during sync (freezing).
-    // This creates massive DeltaTime spikes (e.g. 2.0s). In PPO, multiplying a single step's reward
-    // by 2.0s creates a massive reward anomaly that permanently destroys the gradient!
-    // We strictly clamp the DeltaTime analyzed by the neural network to prevent hitch-corruption.
-    float SafeDeltaTime = FMath::Min(RLDeltaTime, RLStepInterval * 2.0f);
+    // The Python trainer can block the game thread during sync, producing DeltaTime spikes (e.g. 2 s).
+    // Clamp so a single step can never carry an anomalous reward magnitude.
+    const float SafeDeltaTime = FMath::Min(RLDeltaTime, RLStepInterval * 2.0f);
+    const float SuccessRadius = GetSuccessRadiusCm(DroneConfig);
+    const float TiltComfort = FMath::Max(DroneConfig->TiltComfortDeg, 0.f);
+    const float TiltSpan = FMath::Max(DroneConfig->MaxAllowedTiltDeg - TiltComfort, 1.f);
+    const float MaxRollPitchRate = FMath::Max(DroneConfig->MaxRollPitchRateDegPerSec, 1.f);
 
     for (FDroneTrainingState& State : ActiveDrones)
     {
         if (!State.Drone) continue;
-        
-        FVector droneLoc = State.Drone->GetActorLocation();
-        
-        // CRITICAL PROTECTION: Physics Glitches generating NaNs will corrupt the entire Neural Net gradient pool!
-        if (droneLoc.ContainsNaN() || State.Drone->GetVelocity().ContainsNaN())
+
+        const FVector DroneLoc = State.Drone->GetActorLocation();
+        const FVector DroneVel = State.Drone->GetVelocity();
+
+        // Physics glitches producing NaNs would corrupt the whole gradient pool; skip this step for the agent.
+        if (DroneLoc.ContainsNaN() || DroneVel.ContainsNaN())
         {
-            State.LastStepReward = 0.0f; // Clear old step reward so we don't recycle it
-            continue; // Skip this tick entirely to protect the training data
+            State.LastStepReward = 0.0f;
+            continue;
         }
-        
-        const FVector activeTarget = State.EpisodeTarget;
 
-        FVector toTarget = (activeTarget - droneLoc).GetSafeNormal();
-        float targetDist = FVector::Dist(droneLoc, activeTarget);
+        const FVector Target = State.EpisodeTarget;
+        const FVector ToTarget = Target - DroneLoc;
+        const float TargetDist = ToTarget.Size();
+        const FVector DirToTarget = (TargetDist > KINDA_SMALL_NUMBER) ? (ToTarget / TargetDist) : FVector::ZeroVector;
+        const float Speed = DroneVel.Size();
+        const float SpeedCeiling = FMath::Max(GetActiveSpeedCeilingCmSec(DroneConfig, State), 100.f);
 
+        // ---------------------------------------------------------------- Navigation
         if (State.PreviousDistanceToTarget < 0.f)
         {
-            State.PreviousDistanceToTarget = targetDist;
+            State.PreviousDistanceToTarget = TargetDist;
         }
+        const float ClosingSpeed = (State.PreviousDistanceToTarget - TargetDist) / FMath::Max(SafeDeltaTime, 0.0001f);
+        State.PreviousDistanceToTarget = TargetDist;
+        State.LastProgressPerSec = ClosingSpeed;
 
-        // 1. Target Progress Reward (Classic Continuous Physics)
-        float deltaDist = State.PreviousDistanceToTarget - targetDist;
-        float deltaDistPerSec = deltaDist / FMath::Max(SafeDeltaTime, 0.0001f);
-        State.LastProgressPerSec = deltaDistPerSec;
-        
-        // Active speed ceiling for progress normalization (matches vReward / jackpot scaling).
-        float VelActiveCeiling = DroneConfig ? DroneConfig->MaxAllowedSpeed : 1000.f;
-        if (State.EpisodeSpeedLimit > 1.f)
+        const float ProgressTerm = FMath::Clamp(ClosingSpeed / SpeedCeiling, -1.f, 1.f);
+        const float DistanceTerm = -TargetDist / (TargetDist + FMath::Max(W.DistanceRefCm, 50.f));
+
+        // Desired velocity = minimum-time braking profile toward the target + the target's own velocity (moving targets).
+        // v = sqrt(2 a (D - R)) capped at the speed ceiling: cruise at the limit, brake late at BrakingDeceleration
+        // (requires banking ~atan(a/g)). Inside the success zone a gentle centering speed (1/s proportional) capped
+        // at half the success speed gate.
+        float ApproachSpeed = 0.f;
+        if (TargetDist > SuccessRadius)
         {
-            VelActiveCeiling = State.EpisodeSpeedLimit;
-        }
-        const float ProgressSpeedNorm = FMath::Max(VelActiveCeiling, 100.f);
-
-        // SHARPENED DISTANCE PENALTY: Phase 2+ farming fix
-        // Uses a non-linear scaling to make being "just outside" more expensive than being "far away"
-        // in terms of relative trade-offs with facing/stability rewards.
-        const float SuccessRadiusForPenalty = DroneConfig
-            ? FMath::Max(DroneConfig->JackpotSuccessRadiusCm, 50.f)
-            : 200.f;
-
-        float distNormalized = FMath::Clamp(targetDist / DroneConfig->LostDistance, 0.f, 1.f);
-        float distPenalty = -distNormalized;
-        if (targetDist > SuccessRadiusForPenalty)
-        {
-            // Significantly increase penalty as they linger outside the success zone
-            // to counteract the lure of 'free' facing/stability points.
-            const float LingerPenalty = FMath::Pow(distNormalized, 0.7f) * 1.5f;
-            const bool bClosingFast = deltaDistPerSec >= DroneConfig->DistPenaltyProgressReliefSpeedCmSec;
-            distPenalty -= LingerPenalty * (bClosingFast ? DroneConfig->DistPenaltyScaleWhenProgressing : 1.f);
-        }
-
-        const float SignedZErrEarly = activeTarget.Z - droneLoc.Z;
-        const float AbsZErrEarly = FMath::Abs(SignedZErrEarly);
-        if (IsPhase2Training(CurrentTrainingPhase) && DroneConfig
-            && SignedZErrEarly > DroneConfig->Phase2BelowTargetDistPenaltyMinZErrCm
-            && AbsZErrEarly <= DroneConfig->Phase2BelowTargetDistPenaltyMaxZErrCm
-            && targetDist > 200.f)
-        {
-            distPenalty *= DroneConfig->Phase2BelowTargetDistPenaltyScale;
-        }
-        
-        float targetReward = FMath::Clamp((deltaDistPerSec / ProgressSpeedNorm) + distPenalty, -5.f, 2.f);
-
-        State.PreviousDistanceToTarget = targetDist;
-        
-        // TakeoffArmor: ramps jitter/drift penalties only (tilt magnitude/rate are not armored).
-        const float TakeoffArmorDuration = FMath::Max(DroneConfig->TakeoffArmorDurationSec, 0.1f);
-        float TakeoffArmor = FMath::Clamp(State.TimeSinceReset / TakeoffArmorDuration, 0.05f, 1.0f);
-        FRotator rot = State.Drone->GetActorRotation();
-        float absPitch = FMath::Abs(FMath::UnwindDegrees(rot.Pitch));
-        float absRoll = FMath::Abs(FMath::UnwindDegrees(rot.Roll));
-        float MaxTilt = FMath::Max(absPitch, absRoll);
-
-        const float MaxTiltCap = FMath::Max(DroneConfig->MaxAllowedTiltDeg, 1.f);
-        const float TiltComfort = FMath::Clamp(DroneConfig->TiltComfortDeg, 0.f, MaxTiltCap);
-        float tiltExcessPenalty = 0.f;
-        if (MaxTilt > MaxTiltCap)
-        {
-            const float TiltExcess = (MaxTilt - MaxTiltCap) / MaxTiltCap;
-            tiltExcessPenalty = FMath::Square(TiltExcess);
-        }
-        State.LastTiltExcessPenalty = tiltExcessPenalty;
-
-        // Mild stability below comfort band (discourages unnecessary bank without blocking cruise).
-        float stability = 0.f;
-        if (MaxTilt > TiltComfort)
-        {
-            stability = -FMath::Clamp(FMath::Pow((MaxTilt - TiltComfort) / FMath::Max(MaxTiltCap - TiltComfort, 1.f), 2.f), 0.f, 1.f);
-        }
-
-        // Direct orientation jitter penalty: suppress rapid roll/pitch oscillations (wobble) without forbidding banking.
-        const float CurrentSinPitch = FMath::Sin(FMath::DegreesToRadians(rot.Pitch));
-        const float CurrentSinRoll = FMath::Sin(FMath::DegreesToRadians(rot.Roll));
-        float orientationJitterPenalty = 0.f;
-        if (!State.bRecentlyReset)
-        {
-            const float PitchDelta = FMath::Abs(CurrentSinPitch - State.PreviousSinPitch);
-            const float RollDelta = FMath::Abs(CurrentSinRoll - State.PreviousSinRoll);
-            const float OrientationJitter = FMath::Clamp(PitchDelta + RollDelta, 0.f, 2.f);
-            orientationJitterPenalty = OrientationJitter * TakeoffArmor;
-            State.LastOrientationJitter = orientationJitterPenalty;
+            const float BrakingDecel = FMath::Max(DroneConfig->BrakingDecelerationCmSec2, 100.f);
+            const float MinFraction = FMath::Clamp(DroneConfig->MinApproachDesiredSpeedFraction, 0.05f, 0.5f);
+            const float BrakingLimitedSpeed = FMath::Sqrt(2.f * BrakingDecel * (TargetDist - SuccessRadius));
+            ApproachSpeed = FMath::Clamp(BrakingLimitedSpeed, SpeedCeiling * MinFraction, SpeedCeiling);
         }
         else
         {
-            State.LastOrientationJitter = 0.f;
+            ApproachSpeed = FMath::Min(TargetDist, 0.5f * GetSuccessSpeedThresholdCmSec(DroneConfig, State));
         }
-        State.PreviousSinPitch = CurrentSinPitch;
-        State.PreviousSinRoll = CurrentSinRoll;
+        const FVector DesiredVelocity = DirToTarget * ApproachSpeed + State.EpisodeTargetVelocity;
+        const float VelocityErrorRef = FMath::Max(0.3f * SpeedCeiling, 150.f);
+        const float VelocityError = (DroneVel - DesiredVelocity).Size();
+        // Smooth, never-flat score in (0, 1]: 1 when the velocity matches, ~0.1 at 3x the reference error.
+        const float VelocityTrackingScore = 1.f / (1.f + FMath::Square(VelocityError / VelocityErrorRef));
 
-        // --- HEADING DRIFT PENALTY (yaw changes per step) ---
-        // Applied when no explicit look-at heading is being used (e.g., Phase 1).
-        float headingDriftPenalty = 0.f;
-        const bool bHasExplicitLookAt = State.bUseEpisodeLookAt;
+        const float PrecisionTerm = (TargetDist < SuccessRadius) ? FMath::Square(1.f - TargetDist / SuccessRadius) : 0.f;
 
-        if (!State.bRecentlyReset && !bHasExplicitLookAt)
+        float OverspeedTerm = 0.f;
+        if (State.EpisodeSpeedLimit > 1.f)
         {
-            // Shortest-path delta to avoid 1° vs 359° wrap issues.
-            const float yawDeltaDeg = FMath::Abs(FMath::FindDeltaAngleDegrees(rot.Yaw, State.PreviousYawDeg));
-            constexpr float FullPenaltyAtDegPerStep = 15.f;
-            const float yawDeltaNorm = FMath::Clamp(yawDeltaDeg / FullPenaltyAtDegPerStep, 0.f, 1.f);
-            headingDriftPenalty = yawDeltaNorm * TakeoffArmor;
-        }
-        State.LastHeadingDriftPenalty = headingDriftPenalty;
-        State.PreviousYawDeg = rot.Yaw;
-        
-        // 3. 3D Kinematic Velocity Alignment (Directional Alignment Scalar)
-        // Use the active speed ceiling as the normalization ref so the NN is rewarded
-        // for being fast *relative to the current limit*, not the max global speed.
-        
-        float CurrentSpeed = State.Drone->GetVelocity().Size();
-        FVector VelocityNormalized = State.Drone->GetVelocity().GetSafeNormal();
-        
-        // Phase 1 (no episode speed limit): flat cruise — no approach brake profile or overspeed shaping.
-        const bool bApplyApproachSpeedProfile =
-            (CurrentTrainingPhase != EDroneTrainingPhase::Phase1_PositionOnly)
-            || (State.EpisodeSpeedLimit > 1.f);
-
-        const float JackpotSpeedThreshold = FMath::Min(
-            DroneConfig->JackpotSpeedThresholdMaxCm,
-            VelActiveCeiling * DroneConfig->JackpotSpeedLimitFraction);
-
-        float DesiredSpeed = VelActiveCeiling;
-        if (bApplyApproachSpeedProfile)
-        {
-            const float SuccessRadius = DroneConfig
-                ? FMath::Max(DroneConfig->JackpotSuccessRadiusCm, 50.f)
-                : 200.f;
-            const float BrakingStart = FMath::Max(
-                GetBrakingStartDistanceCm(DroneConfig, CurrentTrainingPhase, VelActiveCeiling),
-                SuccessRadius + 50.f);
-            const float ApproachBlend = FMath::Clamp(
-                (targetDist - SuccessRadius) / FMath::Max(BrakingStart - SuccessRadius, 1.f),
-                0.f,
-                1.f);
-            const float MinApproachFraction = FMath::Clamp(DroneConfig->MinApproachDesiredSpeedFraction, 0.05f, 0.5f);
-            DesiredSpeed = VelActiveCeiling * FMath::Max(ApproachBlend, MinApproachFraction);
-            if (targetDist <= SuccessRadius)
+            const float LimitWithGrace = State.EpisodeSpeedLimit * (1.f + FMath::Max(DroneConfig->OverspeedGraceFraction, 0.f));
+            if (Speed > LimitWithGrace)
             {
-                DesiredSpeed = FMath::Min(DesiredSpeed, JackpotSpeedThreshold);
-            }
-        }
-        const float DesiredSpeedRef = FMath::Max(DesiredSpeed, 1.f);
-
-        const float SpeedNormRef = bApplyApproachSpeedProfile ? DesiredSpeedRef : FMath::Max(VelActiveCeiling, 1.f);
-        float SpeedFactor = FMath::Clamp(CurrentSpeed / SpeedNormRef, 0.f, 1.f);
-        if (bApplyApproachSpeedProfile && DesiredSpeedRef > 1.f)
-        {
-            const float GraceMult = 1.f + FMath::Max(DroneConfig->OverspeedGraceFraction, 0.f);
-            const float SpeedCeilingForVReward = DesiredSpeedRef * GraceMult;
-            if (CurrentSpeed > SpeedCeilingForVReward)
-            {
-                const float RefFloor = FMath::Max(
-                    DesiredSpeedRef,
-                    VelActiveCeiling * FMath::Clamp(DroneConfig->OverspeedReferenceMinFraction, 0.05f, 0.5f),
-                    JackpotSpeedThreshold);
-                const float OvershootRatio = FMath::Clamp(
-                    (CurrentSpeed - SpeedCeilingForVReward) / RefFloor,
-                    0.f,
+                const float Ratio = FMath::Clamp((Speed - LimitWithGrace) / State.EpisodeSpeedLimit, 0.f,
                     FMath::Max(DroneConfig->OverspeedMaxRatio, 0.5f));
-                SpeedFactor = FMath::Clamp(1.f - OvershootRatio, 0.f, 1.f);
+                OverspeedTerm = FMath::Square(Ratio);
             }
         }
 
-        float vReward = FVector::DotProduct(VelocityNormalized, toTarget) * SpeedFactor;
-        vReward = FMath::Clamp(vReward, -1.f, 1.f);
-
-        float overspeedPenalty = 0.f;
-        if (bApplyApproachSpeedProfile)
-        {
-            const float SuccessRadius = DroneConfig
-                ? FMath::Max(DroneConfig->JackpotSuccessRadiusCm, 50.f)
-                : 200.f;
-            const float NearSuccessScale = FMath::Max(DroneConfig->OverspeedDisableNearSuccessRadiusScale, 1.f);
-            const bool bSuppressOverspeedNearGoal = targetDist <= (SuccessRadius * NearSuccessScale);
-
-            if (!bSuppressOverspeedNearGoal)
-            {
-                const float GraceMult = 1.f + FMath::Max(DroneConfig->OverspeedGraceFraction, 0.f);
-                const float SpeedCeiling = DesiredSpeedRef * GraceMult;
-                if (CurrentSpeed > SpeedCeiling)
-                {
-                    const float RefFloor = FMath::Max(
-                        DesiredSpeedRef,
-                        VelActiveCeiling * FMath::Clamp(DroneConfig->OverspeedReferenceMinFraction, 0.05f, 0.5f),
-                        JackpotSpeedThreshold);
-                    const float RawRatio = (CurrentSpeed - SpeedCeiling) / RefFloor;
-                    const float OverspeedRatio = FMath::Clamp(
-                        RawRatio,
-                        0.f,
-                        FMath::Max(DroneConfig->OverspeedMaxRatio, 0.5f));
-                    overspeedPenalty = FMath::Square(OverspeedRatio);
-                }
-            }
-        }
-        State.LastOverspeedPenalty = overspeedPenalty;
-
-        // --- SPEED DEMAND & KINEMATIC FREEDOM ---
-        // SpeedDemandPhase forces the drone to go fast when far from target.
-        // KinematicFreedom grants permission to tilt and use effort without penalty, active either
-        // when far from target (accelerating) OR moving fast near target (braking).
-        const float FadeRadius = GetSpeedUtilizationFadeRadiusCm(DroneConfig, CurrentTrainingPhase);
-        const bool bSpeedLimitActive = (State.EpisodeSpeedLimit > 1.f);
-        float SpeedDemandPhase = bSpeedLimitActive
-            ? FMath::Clamp((targetDist - 200.f) / FMath::Max(FadeRadius - 200.f, 1.f), 0.f, 1.f)
-            : 0.f;
-
-        if (bSpeedLimitActive && IsPhase2Training(CurrentTrainingPhase) && DroneConfig
-            && DroneConfig->Phase2SpeedDemandMaxZErrCm > 0.f)
-        {
-            const float XYDistForDemand = FVector::Dist2D(droneLoc, activeTarget);
-            const float AbsZForDemand = FMath::Abs(activeTarget.Z - droneLoc.Z);
-            if (AbsZForDemand > DroneConfig->Phase2SpeedDemandMaxZErrCm && XYDistForDemand < DroneConfig->ZProgressMaxXYCm)
-            {
-                const float ZSpan = FMath::Max(DroneConfig->Phase2BelowTargetDistPenaltyMaxZErrCm - DroneConfig->Phase2SpeedDemandMaxZErrCm, 1.f);
-                const float ZOver = AbsZForDemand - DroneConfig->Phase2SpeedDemandMaxZErrCm;
-                const float ZAtten = FMath::Clamp(1.f - (ZOver / ZSpan), 0.12f, 1.f);
-                SpeedDemandPhase *= ZAtten;
-            }
-        }
-        
-        // SpeedFactor tracks if the drone is physically moving fast relative to its ceiling.
-        const float SpeedFactorForFreedom = FMath::Clamp(CurrentSpeed / FMath::Max(VelActiveCeiling * 0.5f, 100.f), 0.f, 1.f);
-        const float KinematicFreedom = FMath::Max(SpeedDemandPhase, SpeedFactorForFreedom);
-
-        // Forward alignment: how directly velocity is pointed at the target (0 if sideways/backward)
-        const float ForwardAlignment = FMath::Max(0.f, FVector::DotProduct(VelocityNormalized, toTarget));
-
-        // --- SPEED TRACKING REWARD & DEFICIT (transit / profile) ---
-        float speedTrackingReward = 0.f;
-        float speedDeficitPenalty = 0.f;
-        if (bSpeedLimitActive && SpeedDemandPhase > 0.f && DesiredSpeed > 1.f)
-        {
-            const float TrackingError = FMath::Clamp(FMath::Abs(CurrentSpeed - DesiredSpeed) / DesiredSpeedRef, 0.f, 1.f);
-            speedTrackingReward = (1.f - TrackingError) * ForwardAlignment * SpeedDemandPhase;
-            const float SpeedDeficit = FMath::Clamp(1.f - (CurrentSpeed / DesiredSpeedRef), 0.f, 1.f);
-            speedDeficitPenalty = SpeedDeficit * ForwardAlignment * SpeedDemandPhase;
-        }
-        State.LastSpeedTrackingReward = speedTrackingReward;
-
-        // 4. Angular velocity penalties — roll/pitch vs yaw separated (Tier 2).
-        // angVelPenalty uses X/Y only so we do not double-count yaw with YawAngularVelocityPenaltyFactor.
-        float angVelPenalty = 0.f;
-        float yawSpinPenalty = 0.f;
-        if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
-        {
-            const FVector angVelDeg = PhysBody->GetPhysicsAngularVelocityInDegrees();
-            const float rollPitchSpinMag = FVector(angVelDeg.X, angVelDeg.Y, 0.f).Size();
-            const float yawSpeed = FMath::Abs(angVelDeg.Z);
-            State.LastYawRateDegPerSec = yawSpeed;
-
-            const float RollPitchRefDegPerSec = FMath::Max(DroneConfig->MaxRollPitchRateDegPerSec * 2.5f, 120.f);
-            const float rollPitchNorm = FMath::Clamp(rollPitchSpinMag / RollPitchRefDegPerSec, 0.f, 1.f);
-            angVelPenalty = FMath::Square(rollPitchNorm);
-
-            // Ignore moderate |ωz| so heading corrections are not taxed like "spin farming".
-            static constexpr float YawSpinDeadbandDegPerSec = 45.f;
-            static constexpr float YawPenaltyRefDegPerSec   = 160.f;
-            const float yawAboveDeadband = FMath::Max(0.f, yawSpeed - YawSpinDeadbandDegPerSec);
-            const float yawSpan = FMath::Max(YawPenaltyRefDegPerSec - YawSpinDeadbandDegPerSec, 1.f);
-            const float yawNorm = FMath::Clamp(yawAboveDeadband / yawSpan, 0.f, 1.f);
-            //yawSpinPenalty = FMath::Square(yawNorm) * TakeoffArmor;
-        }
-
-        // --- LOOK-AT / FACING REWARD ---
+        // ---------------------------------------------------------------- Heading
         float YawErrorDeg = 0.f;
         const FVector DesiredLookDir = ResolveDesiredLookDir2D(State.Drone, State, &YawErrorDeg);
+        const float SignedYawErrRad = DroneHeadingObjective::GetSignedHorizontalFacingErrorRadians(State.Drone, DesiredLookDir);
 
-        // Horizontal forward (pawn projection to XY) vs desired XY heading — matches observation local heading objective.
-        const FVector FacingForwardXY = DroneHeadingObjective::GetActorForwardDirectionXY(State.Drone);
-        float facingReward = FMath::Clamp(FVector::DotProduct(FacingForwardXY, DesiredLookDir), -1.f, 1.f);
+        const float UpZ = FMath::Clamp(State.Drone->GetActorUpVector().Z, -1.f, 1.f);
+        const float Uprightness = FMath::Clamp(UpZ, 0.f, 1.f);
+        // Facing is only faded once tilt exceeds MaxAllowedTiltDeg (UpZ below cos(MaxAllowed)), so banking hard to
+        // accelerate / brake costs no heading reward.
+        const float CosMaxAllowedTilt = FMath::Max(FMath::Cos(FMath::DegreesToRadians(FMath::Clamp(DroneConfig->MaxAllowedTiltDeg, 5.f, 80.f))), 0.05f);
+        const float FacingUprightGate = FMath::Clamp(UpZ / CosMaxAllowedTilt, 0.f, 1.f);
+        const float FacingTerm = FMath::Cos(SignedYawErrRad) * FacingUprightGate;
 
-        // Scale positive facing by tilt (use StabilityMultiplierRefDeg — not the 35° excess cap).
-        const float StabilityRefDeg = FMath::Max(DroneConfig->StabilityMultiplierRefDeg, 1.f);
-        float StabilityMultiplier = 1.0f - FMath::Clamp(MaxTilt / StabilityRefDeg, 0.f, 1.f);
-        const float FaceTumbleMultiplier = FMath::Max(1.0f - angVelPenalty, 0.f);
+        // Yaw-rate target = feed-forward desired heading rate + proportional correction of the remaining error.
+        // Penalizing deviation from it replaces the old spin / heading-drift penalties without taxing real turns.
+        const float DesiredHeadingRateDeg = DroneHeadingObjective::GetDesiredHeadingRateDegPerSec(
+            State.Drone, DroneVel, State.bUseEpisodeLookAt, State.EpisodeLookAtTarget, State.EpisodeLookAtVelocity,
+            State.EpisodeTarget, State.EpisodeTargetVelocity);
+        const float YawRateTargetDeg = FMath::Clamp(
+            DesiredHeadingRateDeg + 2.0f * FMath::RadiansToDegrees(SignedYawErrRad), -180.f, 180.f);
 
-        // BUG FIX: Only scale positive facingReward (see prior note on wrong-way + spin exploit).
-        if (facingReward > 0.f)
-        {
-            facingReward *= (FaceTumbleMultiplier * StabilityMultiplier);
-        }
-
-        float lookAtTrackingReward = 0.f;
-        if (CurrentTrainingPhase == EDroneTrainingPhase::Phase4_MovingLookAtTracking && State.bUseEpisodeLookAt)
-        {
-            const float YawWindow = FMath::Max(DroneConfig->LookAtTrackingYawWindowDeg, 5.f);
-            const float AbsYawErr = FMath::Abs(YawErrorDeg);
-            if (AbsYawErr <= YawWindow)
-            {
-                const float AlignScore = 1.f - (AbsYawErr / YawWindow);
-                lookAtTrackingReward = DroneConfig->LookAtTrackingRewardFactor * AlignScore
-                    * (FaceTumbleMultiplier * StabilityMultiplier);
-            }
-            else
-            {
-                const float Misalign = FMath::Clamp((AbsYawErr - YawWindow) / 90.f, 0.f, 1.f);
-                lookAtTrackingReward = -DroneConfig->LookAtMisalignPenaltyFactor * Misalign;
-            }
-        }
-
-        // STABLE STRAFING: Allowed to move independently of facing.
-        // We removed the severe multiplying penalty to velocity/target metrics that occurred when not facing perfectly,
-        // which previously caused the drone to completely halt progression until yaw was fully aligned.
-        // Both Progression and Facing rewards are fully additive and unencumbered here.
-        
-        // Speed points are only awarded if it's not completely sideways tumbling out of the sky.
-        if (vReward > 0.f)
-        {
-            vReward *= StabilityMultiplier;
-        }
-
-        // Phase-aware hover zone radius (used for hoverStabilizationReward).
-        float HoverZoneRadius = 200.f;
-
-        // HOVER STABILIZATION: reward dampening physics when inside the target zone.
-        // Zone is wider in early phases so the agent gets jackpot experience more often
-        // and can learn what "at the target" feels like before the curriculum tightens it.
-
-        float hoverStabilizationReward = 0.f;
-        const bool bProgressIsNonWorsening = (deltaDistPerSec >= -10.f);
-        if (targetDist <= HoverZoneRadius)
-        {
-             // Reward lowering speed close to 0
-             float HoverSpeedScore = 1.0f - FMath::Clamp(CurrentSpeed / FMath::Max(JackpotSpeedThreshold, 1.f), 0.f, 1.f);
-             // Reward lowering angular spin close to 0
-             float HoverSpinScore = 1.0f - FMath::Clamp(angVelPenalty * 2.0f, 0.f, 1.f);
-             
-             // Integral Distance Reward logic: Scale reward based on accumulated time inside boundaries
-             float IntegralHoverBonus = State.TimeInTargetRadius * 1.5f;
-
-             hoverStabilizationReward = (HoverSpeedScore + HoverSpinScore + IntegralHoverBonus) * 1.5f; 
-        }
-
-        // --- TARGET CENTERING (bullseye): full bonus at/inside inner radius, smooth falloff to outer edge ---
-        float targetCenteringReward = 0.f;
-        const float OuterR = FMath::Max(DroneConfig->TargetCenteringOuterRadiusCm, 10.f);
-        float InnerR = FMath::Clamp(DroneConfig->TargetCenteringInnerRadiusCm, 5.f, OuterR - 5.f);
-        if (targetDist <= OuterR)
-        {
-            float RingScalar = 1.f;
-            if (targetDist > InnerR)
-            {
-                const float Span = FMath::Max(OuterR - InnerR, 1.f);
-                const float t = FMath::Clamp((targetDist - InnerR) / Span, 0.f, 1.f);
-                RingScalar = 1.f - t * t * (3.f - 2.f * t);
-            }
-            targetCenteringReward = RingScalar * W.TargetCenteringFactor;
-        }
-
-        // --- APPROACH-PHASE YAW INCENTIVE ---
-        if (targetDist > 200.f)
-        {
-            static constexpr float ApproachYawWindow = 45.f;
-            if (YawErrorDeg < ApproachYawWindow)
-            {
-                float alignFactor = 1.f - (YawErrorDeg / ApproachYawWindow);
-                float proximityScale = 1.f - FMath::Clamp(targetDist / DroneConfig->LostDistance, 0.f, 1.f);
-                hoverStabilizationReward += alignFactor * proximityScale * 0.5f;
-            }
-        }
-
-        // --- ALTITUDE PROGRESS (3D reach — reduces |Z error|) ---
-        const float SignedZErr = activeTarget.Z - droneLoc.Z;
-        const float AbsZErr = FMath::Abs(SignedZErr);
-        State.LastAbsZErrorCm = AbsZErr;
-        State.LastXYDistToTargetCm = FVector::Dist2D(droneLoc, activeTarget);
-        State.Last3DDistToTargetCm = targetDist;
-
-        if (State.PreviousAbsZErrorCm < 0.f)
-        {
-            State.PreviousAbsZErrorCm = AbsZErr;
-        }
-        const float ZImproveCm = State.PreviousAbsZErrorCm - AbsZErr;
-        const float ZProgressRef = FMath::Max(DroneConfig->AltitudeProgressRefCm, 10.f);
-        float AltitudeFactor = W.AltitudeProgressFactor;
-        float ClimbFactor = W.ClimbHintFactor;
-        if (IsPhase2Training(CurrentTrainingPhase) && DroneConfig)
-        {
-            AltitudeFactor *= DroneConfig->Phase2AltitudeProgressMultiplier;
-            ClimbFactor *= DroneConfig->Phase2ClimbHintMultiplier;
-        }
-
-        float altitudeProgressReward = AltitudeFactor
-            * FMath::Clamp(ZImproveCm / ZProgressRef, -1.f, 1.f);
-        if (SignedZErr > DroneConfig->ClimbHintMinAltitudeErrorCm)
-        {
-            altitudeProgressReward += ClimbFactor
-                * FMath::Clamp(State.Drone->GetVelocity().Z / 400.f, 0.f, 1.f);
-        }
-        bool bHasDetachedThruster = false;
-        {
-            TArray<UThrusterComponent*> Thrusters;
-            State.Drone->GetComponents<UThrusterComponent>(Thrusters);
-            for (UThrusterComponent* Thr : Thrusters)
-            {
-                if (Thr && Thr->IsDetached())
-                {
-                    bHasDetachedThruster = true;
-                    break;
-                }
-            }
-        }
-        if (bHasDetachedThruster)
-        {
-            altitudeProgressReward *= DroneConfig->DetachedAltitudeBoost;
-        }
-        State.PreviousAbsZErrorCm = AbsZErr;
-        State.LastAltitudeProgressReward = altitudeProgressReward;
-
-        // --- STAY-ALOFT BONUS ---
-        const float StayAloftXYRange = FMath::Max(DroneConfig->StayAloftXYRangeCm, 100.f);
-        float XYDist = State.LastXYDistToTargetCm;
-        float StayAloftXYScale = FMath::Clamp(1.f - (XYDist / StayAloftXYRange), 0.f, 1.f);
-        float AltitudeDiff = AbsZErr;
-        const float StayAloftAltMax = FMath::Max(GetStayAloftMaxAltitudeDiffCm(DroneConfig, CurrentTrainingPhase), 50.f);
-        float stayAloftBonus = (AltitudeDiff <= StayAloftAltMax) ? (0.2f * StayAloftXYScale) : 0.0f;
-
-        // --- JITTER PENALTY ---
-        // Suppressed during bRecentlyReset (first ~1s after spawn) to avoid the cold-start spike:
-        // a warm loaded policy immediately outputs non-zero throttles against a zeroed PreviousAction
-        // buffer, making the first RL step look like a violent thruster slam even though no physical
-        // action change occurred. Suppressing here lets PreviousAction stabilize to real values first.
-        float jitterPenalty = 0.f;
-        if (!State.bRecentlyReset && State.PreviousAction.Num() > 0 && State.CurrentAction.Num() > 0)
-        {
-            const int32 ThrottleChannels = FMath::Min(4, FMath::Min(State.CurrentAction.Num(), State.PreviousAction.Num()));
-            for (int32 actionIdx = 0; actionIdx < ThrottleChannels; actionIdx++)
-            {
-                const float diff = FMath::Abs(State.CurrentAction[actionIdx] - State.PreviousAction[actionIdx]);
-                // Penalize throttle chattering directly; this targets wobble without over-penalizing gimbal steering.
-                jitterPenalty += diff;
-            }
-            if (ThrottleChannels > 0)
-            {
-                jitterPenalty /= ThrottleChannels;
-                jitterPenalty *= 2.0f;
-            }
-        }
-        const float actionDelta = jitterPenalty;
-        State.PreviousAction = State.CurrentAction;
-
-        float effortPenalty = 0.f;
-        const TArray<float>& EffortSource = (State.AppliedActuatorAction.Num() >= 4) ? State.AppliedActuatorAction : State.CurrentAction;
-        if (EffortSource.Num() > 0)
-        {
-            float ThrusterSum = 0.f;
-            int32 ThrusterCount = 0;
-            for (int32 ActionIdx = 0; ActionIdx < EffortSource.Num() && ActionIdx < 4; ++ActionIdx)
-            {
-                ThrusterSum += FMath::Clamp(EffortSource[ActionIdx], 0.f, 1.f);
-                ThrusterCount++;
-            }
-            if (ThrusterCount > 0)
-            {
-                const float AvgThrust = ThrusterSum / ThrusterCount;
-                const float EffortAttenuation = 1.f - (KinematicFreedom * 0.85f);
-                effortPenalty = FMath::Square(AvgThrust) * EffortAttenuation;
-            }
-        }
-
-        float tiltRatePenalty = 0.f;
+        float WorldYawRateDeg = 0.f;
+        float RollPitchRateDeg = 0.f;
         if (UPrimitiveComponent* PhysBody = State.Drone->GetPhysicsBody())
         {
-            const FVector LocalAngVel = PhysBody->GetComponentTransform().InverseTransformVectorNoScale(PhysBody->GetPhysicsAngularVelocityInDegrees());
-            const float RollPitchRate = FMath::Sqrt(FMath::Square(LocalAngVel.X) + FMath::Square(LocalAngVel.Y));
-            const float MaxRate = FMath::Max(DroneConfig->MaxRollPitchRateDegPerSec, 1.f);
-            const float RateExcess = FMath::Max(0.f, RollPitchRate - MaxRate) / MaxRate;
-            tiltRatePenalty = FMath::Square(RateExcess);
-            const float TiltFreedomAtten = FMath::Clamp(DroneConfig->KinematicFreedomTiltAttenuation, 0.f, 1.f);
-            tiltRatePenalty *= (1.f - (KinematicFreedom * TiltFreedomAtten * 0.80f));
+            const FVector WorldAngVelDeg = PhysBody->GetPhysicsAngularVelocityInDegrees();
+            WorldYawRateDeg = WorldAngVelDeg.Z;
+            const FVector LocalAngVelDeg = PhysBody->GetComponentTransform().InverseTransformVectorNoScale(WorldAngVelDeg);
+            RollPitchRateDeg = FVector2D(LocalAngVelDeg.X, LocalAngVelDeg.Y).Size();
+        }
+        State.LastYawRateDegPerSec = FMath::Abs(WorldYawRateDeg);
+        const float YawRateErrorTerm = FMath::Min(FMath::Square((WorldYawRateDeg - YawRateTargetDeg) / 180.f), 4.f);
+
+        // ---------------------------------------------------------------- Stability
+        const float TiltDeg = GetTiltFromVerticalDeg(State.Drone);
+        const float TiltTerm = FMath::Min(FMath::Square(FMath::Max(0.f, TiltDeg - TiltComfort) / TiltSpan), 4.f);
+        const float AngularRateTerm = FMath::Min(FMath::Square(RollPitchRateDeg / MaxRollPitchRate), 4.f);
+        const float AliveTerm = (TiltDeg < 90.f) ? 1.f : 0.f;
+
+        // Post-thruster-loss recovery window. Inside it: stabilize first (recovery reward on, navigation / facing /
+        // action-rate faded out). It fades linearly, and afterwards the reward is exactly the intact one. Paying the
+        // recovery reward for the whole episode made hovering in place on 3 thrusters a net-positive local optimum.
+        const float LossRecoveryWeight = GetThrusterLossRecoveryWeight(DroneConfig, State);
+        const float NavigationScale = 1.f - LossRecoveryWeight;
+
+        float RecoveryTerm = 0.f;
+        if (LossRecoveryWeight > 0.f && State.bHoverFeasibleAfterFailure)
+        {
+            RecoveryTerm = LossRecoveryWeight * Uprightness
+                * (1.f - FMath::Clamp(RollPitchRateDeg / MaxRollPitchRate, 0.f, 1.f));
         }
 
-        // Detached-thruster recovery reward: only active when at least one thruster is detached AND recovery is physically feasible.
-        float detachedRecoveryReward = 0.f;
-        if (State.bHoverFeasibleAfterFailure && State.Drone->MovementComp)
+        // ---------------------------------------------------------------- Actuation
+        // Skip only the very first decision after reset (previous action is the neutral reset vector).
+        float ActionDelta = 0.f;
+        const int32 ActionCount = FMath::Min(State.CurrentAction.Num(), State.PreviousAction.Num());
+        if (State.TimeSinceReset > RLStepInterval * 1.5f && ActionCount > 0)
         {
-            bool bHasDetached = false;
-            for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
+            for (int32 a = 0; a < ActionCount; ++a)
             {
-                if (!State.Drone->MovementComp->IsSlotOperational(SlotIdx))
-                {
-                    bHasDetached = true;
-                    break;
-                }
+                ActionDelta += FMath::Abs(State.CurrentAction[a] - State.PreviousAction[a]);
             }
-
-            if (bHasDetached)
-            {
-                const float SpeedScore = 1.f - FMath::Clamp(CurrentSpeed / 300.f, 0.f, 1.f);
-                const float TiltScore = 1.f - FMath::Clamp(MaxTilt / FMath::Max(DroneConfig->MaxAllowedTiltDeg, 1.f), 0.f, 1.f);
-                const float SpinScore = 1.f - FMath::Clamp(angVelPenalty * 2.0f, 0.f, 1.f);
-                detachedRecoveryReward = (0.35f * SpeedScore + 0.45f * TiltScore + 0.20f * SpinScore) * TakeoffArmor;
-            }
+            ActionDelta /= static_cast<float>(ActionCount);
         }
+        // Advance the previous-action buffer (also feeds the PreviousAction observation).
+        State.PreviousAction = State.CurrentAction;
 
-        float sensorPenalty = 0.f;
-        bool bIsScraping = false;
-        float DownSensorDensityForEscape = 1.f; // defaults to "floor is solid" until sensor reads otherwise
-        float WorstCaseSensorDensity = 0.f;     // Cache for anti-farming check
-        
-        // Phase 5 corridor training uses a higher obstacle penalty to enforce tight wall avoidance.
-        // Phases 1-4 use the base ObstaclePenaltyFactor from the config.
-        const float PenaltyScale = (CurrentTrainingPhase == EDroneTrainingPhase::Phase6_NavMeshCorridor && DroneConfig)
-            ? DroneConfig->Phase5ObstaclePenaltyFactor
-            : (DroneConfig ? DroneConfig->RewardWeights.ObstaclePenaltyFactor : 1.0f);
-
-        UDroneSensorComponent* SensorComp = State.Drone->FindComponentByClass<UDroneSensorComponent>();
-        if (SensorComp)
+        float EffortTerm = 0.f;
         {
-            TArray<float> Readings;
-            SensorComp->GetProximityReadings(Readings);
-            WorstCaseSensorDensity = (Readings.Num() > 16) ? Readings[16] : 0.f;
-            const TArray<FVector>& SensorDirs = SensorComp->GetDirections();
-
-            // Local-space velocity for the directional component.
-            // Tells the NN *which action* to change, not just that it's wrong.
-            FVector DroneLocalVelNorm = State.Drone->GetActorTransform()
-                .InverseTransformVectorNoScale(State.Drone->GetVelocity())
-                .GetSafeNormal();
-
-            // BUG FIX: Only iterate the 12 *directional* rays (SensorDirs.Num()).
-            // Readings has 13 entries: slots 0-11 = directional rays, slot 12 = aggregate
-            // WorstCaseDensity. The aggregate is already the max of slots 0-11, so including
-            // it in the penalty loop double-counts the worst obstacle, adding up to
-            // -21 * PenaltyScale of phantom penalty per frame. Excluding it corrects this.
-            const int32 DirectionalCount = FMath::Min(Readings.Num() - 1, SensorDirs.Num());
-
-            float sensorRelief = 0.f;
-
-            for (int32 si = 0; si < DirectionalCount; si++)
+            const TArray<float>& EffortSource = (State.AppliedActuatorAction.Num() >= DroneSchemaConstants::NumThrusterSlots)
+                ? State.AppliedActuatorAction : State.CurrentAction;
+            const int32 ThrottleCount = FMath::Min(DroneSchemaConstants::NumThrusterSlots, EffortSource.Num());
+            for (int32 t = 0; t < ThrottleCount; ++t)
             {
-                const float density = Readings[si];
-
-                // --- Floor Proximity Forgiveness (Weighted Penalties) ---
-                // If the ray is pointing largely downwards in World Space, heavily scale down its penalty 
-                // so the drone is allowed to safely fly at low altitudes without triggering a massive echo-chamber penalty.
-                // Conversely, if pointing forward, penalize heavily.
-                FVector WorldRayDir = State.Drone->GetActorRotation().RotateVector(SensorDirs[si]);
-                float RayPenaltyScale = PenaltyScale;
-                if (WorldRayDir.Z < -0.2f)
-                {
-                    RayPenaltyScale *= 0.1f; // Massively reduced from 0.4f to allow floor skimming
-                }
-                else if (WorldRayDir.Z > 0.5f)
-                {
-                    RayPenaltyScale *= 0.5f; // Mitigate ceiling scraping to prevent instant paralysis
-                }
-                
-                if (WorldRayDir.X > 0.5f)
-                {
-                    RayPenaltyScale *= 2.0f; // Much harsher penalty for approaching forward walls
-                }
-
-                // --- Soft ramp: fires from density 0.3 (~370 cm at 1000 cm range) ----------
-                // Provides >200 cm of continuous gradient for the NN to react to before contact.
-                if (density > 0.3f)
-                {
-                    // Linear 0→1 as density goes 0.3→1.0
-                    float SoftFactor = (density - 0.3f) / 0.7f;
-                    sensorPenalty -= RayPenaltyScale * 3.0f * SoftFactor;
-                }
-
-                // --- Hard exponential spike: density > 0.7 (~168 cm) -----------------------
-                // True normalized exponential: curve = (e^(k*x) - 1) / (e^k - 1), k=4
-                // At density=0.7 → curve=0, at density=1.0 → curve=1.
-                // Max magnitude: -15 * PenaltyScale per ray at contact.
-                if (density > 0.7f)
-                {
-                    static constexpr float kExpK   = 4.0f;
-                    static constexpr float kExpNorm = 53.598f; // e^4 - 1, pre-computed
-                    float HardFactor = (density - 0.7f) / 0.3f;           // 0→1 as density 0.7→1.0
-                    float ExpCurve   = (FMath::Exp(kExpK * HardFactor) - 1.0f) / kExpNorm; // 0→1
-                    sensorPenalty -= RayPenaltyScale * 15.0f * ExpCurve;
-                }
-
-                // --- Scraping flag: density > 0.9 (~68 cm) ----------------------------------
-                if (density > 0.9f)
-                {
-                    bIsScraping = true;
-                }
-
-                // --- Directional velocity penalty -------------------------------------------
-                // If the drone is actively flying TOWARDS a hot sensor, add extra penalty
-                // proportional to both proximity and closing velocity.
-                if (density > 0.3f)
-                {
-                    float VelTowardSensor = FVector::DotProduct(DroneLocalVelNorm, SensorDirs[si]);
-                    if (VelTowardSensor > 0.f)
-                    {
-                        sensorPenalty -= RayPenaltyScale * density * VelTowardSensor * 3.0f;
-                    }
-                    else if (VelTowardSensor < -0.1f)
-                    {
-                        // Provide an active relief gradient for backing away!
-                        // Bypasses the soft cap below so the Neural Network gets an uncompressed reward for taking escape action
-                        sensorRelief += RayPenaltyScale * density * FMath::Abs(VelTowardSensor) * 4.0f;
-                    }
-                }
+                EffortTerm += FMath::Square(FMath::Clamp(EffortSource[t], 0.f, 1.f));
             }
-
-            // BUG FIX: Soft-compress the total sensor penalty!
-            // A hard Max() cap (or hitting the global reward clamp) creates a completely flat reward surface. 
-            // In a flat surface, the PPO gradient collapses to zero. The drone learns to "play dead" 
-            // (output zero throttle) because thrusting incurs a jitter penalty without improving the capped sensor penalty.
-            // This rational curve preserves a continuous, non-zero gradient no matter how deep the drone is stuck.
-            const float SoftCapThreshold = -15.0f * PenaltyScale;
-            if (sensorPenalty < SoftCapThreshold)
+            if (ThrottleCount > 0)
             {
-                float Overshoot = SoftCapThreshold - sensorPenalty; // positive magnitude
-                float MaxExtraPenalty = 5.0f * PenaltyScale; 
-                // Asymptotes at (SoftCapThreshold - MaxExtraPenalty) = -20.0f * PenaltyScale
-                sensorPenalty = SoftCapThreshold - (MaxExtraPenalty * (Overshoot / (Overshoot + (10.0f * PenaltyScale))));
-            }
-
-            // Apply uncompressed relief! Overcomes jitter penalty and encourages escape
-            sensorPenalty += sensorRelief;
-
-            // Cache down-sensor density for the escape bonus below.
-            // Slot 5 in DroneSensorComponent is the Down (-Z) ray.
-            DownSensorDensityForEscape = (Readings.Num() > 5) ? Readings[5] : 1.0f;
-        }
-
-        if (bIsScraping)
-        {
-            // By NOT clamping targetReward, vReward, and facingReward to 15%, 
-            // the NN retains a strong incentive to reach the target, which mathematically
-            // justifies the thrust/jitter penalties necessary to escape the obstacle.
-
-            // CRITICAL RECOVERY OVERRIDE: Stop the drone from giving up!
-            // When scraped against an obstacle, the jitter penalty heavily suppresses thruster activation.
-            // By wiping the jitter penalty, the neural net is free to wildly explore escape actions.
-            jitterPenalty = 0.f;
-
-            // Immediately reward the direct INTENT to thrust while stuck!
-            // This guarantees an instant positive gradient for fighting back, circumventing 
-            // the initial velocity=0 dilemma where `sensorRelief` hasn't kicked in yet.
-            float ThrusterSum = 0.f;
-            const TArray<float>& ScrapeSource = (State.AppliedActuatorAction.Num() >= 4) ? State.AppliedActuatorAction : State.CurrentAction;
-            const int32 NumMotors = FMath::Min(4, ScrapeSource.Num());
-            for (int32 mIdx = 0; mIdx < NumMotors; ++mIdx) { ThrusterSum += FMath::Clamp(ScrapeSource[mIdx], 0.f, 1.f); }
-            float AvgThrust = ThrusterSum / FMath::Max(1, NumMotors);
-            
-            // Generate a massive localized bonus (+3.0 per tick at full throttle) to break the freeze.
-            sensorPenalty += AvgThrust * 3.0f * PenaltyScale;
-
-            // BUG FIX: Do NOT force stability = -1.0f here.
-            // Give a small "lift is possible" escape bonus when the floor is clear.
-            // Down-ray slot (index 5): density < 0.5 means the drone can safely thrust up.
-            if (DownSensorDensityForEscape < 0.5f)
-            {
-                sensorPenalty += 0.5f; // tiny upward escape signal
+                EffortTerm /= static_cast<float>(ThrottleCount);
             }
         }
 
-        // We allow the drone to freely dive below its initial spawn grid to reach generated 3D targets!
-        // The dynamic raytraced sensorPenalty fully handles floor scraping logic now.
+        // ---------------------------------------------------------------- Sum (per-second rate)
+        // Time cost outside the goal: each extra second away from the target costs reward, so the fastest
+        // stable approach (banking to accelerate / brake) is optimal instead of a slow, comfortable drift.
+        const float OutsideGoalTerm = (TargetDist > SuccessRadius) ? 1.f : 0.f;
+        const float TargetRate = NavigationScale * (W.VelocityTrackingFactor * VelocityTrackingScore
+            + W.ProgressFactor * ProgressTerm
+            + W.DistanceFactor * DistanceTerm
+            + W.OutsideGoalTimePenalty * OutsideGoalTerm);
+        const float HoverRate = W.PrecisionFactor * PrecisionTerm + W.AliveBonus * AliveTerm;
+        const float FacingRate = NavigationScale * W.FacingFactor * FacingTerm;
+        const float StabilityRate = W.TiltPenaltyFactor * TiltTerm
+            + W.AngularRatePenaltyFactor * AngularRateTerm
+            + W.YawRateErrorPenaltyFactor * YawRateErrorTerm;
+        const float RecoveryRate = W.DetachedRecoveryRewardFactor * RecoveryTerm;
+        // Large, sudden corrections are exactly what a fresh thruster loss needs: fade the action-rate penalty in.
+        const float ActuationRate = NavigationScale * W.ActionRatePenaltyFactor * ActionDelta + W.EffortPenaltyFactor * EffortTerm;
+        const float OverspeedRate = W.OverspeedPenaltyFactor * OverspeedTerm;
 
-        // Curriculum Fading based on Config Blend Parameter
-        float DynamicDistWeight = FMath::Lerp(W.DistanceToTargetFactor * 1.5f, W.DistanceToTargetFactor, DroneConfig->CurriculumBlend);
-        float DynamicFaceWeight = FMath::Lerp(W.FacingTargetFactor * 0.1f, W.FacingTargetFactor, DroneConfig->CurriculumBlend);
-        float DynamicVelWeight = FMath::Lerp(W.VelocityAlignmentFactor * 0.5f, W.VelocityAlignmentFactor, DroneConfig->CurriculumBlend);
-
-        // HOVER SURVIVAL REWARD:
-        // A small positive constant reward for maintaining altitude successfully.
-        // It's intentionally larger than the *downward proximity penalty* so that
-        // high sensor density near the floor doesn't cause a negative feedback loop that makes it give up.
-        // ANTI-FARMING: Only pay out when near obstacles (WorstCaseDensity > 0.5) so it doesn't farm empty air!
-        float hoverSurvivalReward = 0.f;
-        const bool bHasRelevantSensorContact = WorstCaseSensorDensity > 0.25f;
-        const float targetProximity = 1.f - FMath::Clamp(targetDist / FMath::Max(DroneConfig->LostDistance, 1.f), 0.f, 1.f);
-        if (droneLoc.Z > 30.f && MaxTilt < 80.f && bHasRelevantSensorContact && bProgressIsNonWorsening)
-        {
-            hoverSurvivalReward = 0.35f * PenaltyScale * targetProximity;
-        }
-
-        // Outside the target zone, keep hover-style rewards low so progress dominates.
-        if (targetDist > HoverZoneRadius)
-        {
-            hoverStabilizationReward *= 0.25f;
-            stayAloftBonus *= 0.4f;
-        }
-
-        // Jitter only: KinematicFreedom does not attenuate tilt magnitude/rate penalties.
-        orientationJitterPenalty *= (1.f - (KinematicFreedom * 0.70f));
-        const float TiltFreedomAttenStability = FMath::Clamp(DroneConfig->KinematicFreedomTiltAttenuation, 0.f, 1.f);
-        stability *= (1.f - (KinematicFreedom * TiltFreedomAttenStability * 0.80f));
-
-        float r = (targetReward * DynamicDistWeight) +
-                  (vReward * DynamicVelWeight) + 
-                  (stability * W.StabilityFactor) + 
-                  (tiltExcessPenalty * W.TiltExcessPenaltyFactor) +
-                  (facingReward * DynamicFaceWeight) + 
-                  (jitterPenalty * W.JitterPenaltyFactor) + 
-                  (orientationJitterPenalty * W.OrientationJitterPenaltyFactor) +
-                  (headingDriftPenalty * W.HeadingDriftPenaltyFactor) +
-                  (effortPenalty * W.EffortPenaltyFactor) +
-                  (tiltRatePenalty * W.TiltRatePenaltyFactor) +
-                  (detachedRecoveryReward * W.DetachedRecoveryRewardFactor) +
-                  (overspeedPenalty * W.OverspeedSoftPenaltyFactor) +
-                  (speedTrackingReward * W.SpeedTrackingRewardFactor) +
-                  (angVelPenalty * W.AngularVelocityPenaltyFactor) +
-                  (yawSpinPenalty * W.YawAngularVelocityPenaltyFactor) +
-                  //sensorPenalty +  reemoving sensor penalty 
-                  (speedDeficitPenalty * W.SpeedDeficitPenaltyFactor) +
-                  altitudeProgressReward +
-                  hoverStabilizationReward + 
-                  stayAloftBonus + 
-                  hoverSurvivalReward + 
-                  targetCenteringReward +
-                  lookAtTrackingReward;
-                  // Note: Time efficiency is a one-shot bonus at the jackpot moment (PendingReward),
-                  // not a per-step penalty. See the jackpot block above.
-                  
+        float r = TargetRate + HoverRate + FacingRate + StabilityRate + RecoveryRate + ActuationRate + OverspeedRate;
         const float PerStepClamp = FMath::Max(DroneConfig->MaxPerStepRewardMagnitude, 1.f);
         r = FMath::Clamp(r, -PerStepClamp, PerStepClamp);
-                  
-        // Correctly accumulate continuous physics rewards by DeltaTime
-        // and pull any instantaneous state terminal discrete punishments cleanly into PPO memory map
+
+        // Continuous rate * step interval, plus discrete payouts accumulated since the last step.
         State.LastStepReward = (r * SafeDeltaTime) + State.PendingReward;
-        
-        // Final sanity check before passing to the framework memory map
         if (!FMath::IsFinite(State.LastStepReward))
         {
-             State.LastStepReward = 0.f;
+            State.LastStepReward = 0.f;
         }
 
-        State.LastTargetTerm = (targetReward * DynamicDistWeight) * SafeDeltaTime;
-        State.LastHoverTerm = (hoverStabilizationReward + hoverSurvivalReward + stayAloftBonus + targetCenteringReward) * SafeDeltaTime;
-        State.LastSpinTerm = ((angVelPenalty * W.AngularVelocityPenaltyFactor) + (yawSpinPenalty * W.YawAngularVelocityPenaltyFactor)
-            + (tiltRatePenalty * W.TiltRatePenaltyFactor) + (tiltExcessPenalty * W.TiltExcessPenaltyFactor)) * SafeDeltaTime;
-        State.LastSensorTerm = sensorPenalty * SafeDeltaTime;
-        State.LastTiltDeg = MaxTilt;
+        // ---------------------------------------------------------------- Telemetry
+        State.LastTargetTerm = TargetRate * SafeDeltaTime;
+        State.LastHoverTerm = HoverRate * SafeDeltaTime;
+        State.LastFacingTerm = FacingRate * SafeDeltaTime;
+        State.LastSpinTerm = StabilityRate * SafeDeltaTime;
+        State.LastRecoverySignal = RecoveryRate * SafeDeltaTime;
+        State.LastOverspeedPenalty = OverspeedTerm;
+        State.LastVelocityTrackingScore = VelocityTrackingScore;
+        State.LastTiltDeg = TiltDeg;
         State.LastYawErrorDeg = YawErrorDeg;
-        State.LastActionEffort = effortPenalty;
-        State.LastActionDelta = actionDelta;
-        State.LastRecoverySignal = bIsScraping ? 1.f : 0.f;
-        State.LastSpeedDeficitPenalty = speedDeficitPenalty;
-        State.LastLookAtTrackingTerm = lookAtTrackingReward * SafeDeltaTime;
+        State.LastActionEffort = EffortTerm;
+        State.LastActionDelta = ActionDelta;
+        State.LastAbsZErrorCm = FMath::Abs(ToTarget.Z);
+        State.LastXYDistToTargetCm = FVector::Dist2D(DroneLoc, Target);
+        State.Last3DDistToTargetCm = TargetDist;
 
-        if (bLogRewardComponents && State.AgentId == 0) // Log Agent 0 only to avoid console flood
+        if (bLogRewardComponents && State.AgentId == 0) // Agent 0 only to avoid console flood
         {
-            /*
-             UE_LOG(LogTemp, Log, TEXT("Agent 0 | Target: %.2f | Vel: %.2f | Face: %.2f | Jitter: %.2f | Sensor: %.2f | HoverInt: %.2f | Total: %.3f"),
-                (targetReward * DynamicDistWeight) * SafeDeltaTime,
-                (vReward * DynamicVelWeight) * SafeDeltaTime,
-                (facingReward * DynamicFaceWeight) * SafeDeltaTime,
-                (jitterPenalty * W.JitterPenaltyFactor) * SafeDeltaTime,
-                sensorPenalty * SafeDeltaTime,
-                hoverStabilizationReward * SafeDeltaTime,
-                State.LastStepReward);
-                */
-             
-             DrawDebugString(GetWorld(), droneLoc + FVector(0, 0, 150),
-                FString::Printf(TEXT("Rwd: %.2f | Snsr: %.2f%s"),
-                    State.LastStepReward, sensorPenalty,
-                    bIsScraping ? TEXT(" [SCRAPING]") : TEXT("")),
-                nullptr, bIsScraping ? FColor::Red : FColor::White, SafeDeltaTime);
+            DrawDebugString(GetWorld(), DroneLoc + FVector(0, 0, 150),
+                FString::Printf(TEXT("Rwd %.3f | Tgt %.2f Hov %.2f Face %.2f Stab %.2f Act %.2f"),
+                    State.LastStepReward, TargetRate, HoverRate, FacingRate, StabilityRate, ActuationRate),
+                nullptr, FColor::White, SafeDeltaTime);
         }
-        
-        // Track physics vector for neural network latency modeling
-        if (UPrimitiveComponent* PC = State.Drone->GetPhysicsBody())
-        {
-             State.PreviousVelocity = PC->GetPhysicsLinearVelocity();
-        }
+
+        // NOTE: PreviousVelocity is snapshotted in Tick() AFTER RunTraining/RunInference gathers observations.
+        // Snapshotting it here (before observation gathering) made the acceleration observation always zero.
 
         State.EpisodeReward += State.LastStepReward;
         State.PendingReward = 0.f; // Wipe back down to zero to prevent snowballing
@@ -3329,12 +3217,20 @@ void ADroneTrainingManager::LogEffectiveStartupConfiguration(const ADronePawn* S
         }
     }
 
-    if (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly &&
-        (Wind > 0.f || FailChance > 0.f || StartDetach > 0.f || ImpactChance > 0.f))
+    UE_LOG(LogTemp, Warning, TEXT("  Curriculum      : DisturbancesFromPhase=%d | MovingTargetsFromPhase=%d | AutoPromote=%s (>=%.0f%% over %d eps) | Replay=%.0f%%"),
+        DroneConfig ? DroneConfig->DisturbanceMinPhase : 0,
+        DroneConfig ? DroneConfig->MovingTargetMinPhase : 0,
+        bAutoPromotePhase ? TEXT("ON") : TEXT("OFF"), PromotionSuccessRate * 100.f, PromotionMinEpisodes, PhaseReplayChance * 100.f);
+    UE_LOG(LogTemp, Warning, TEXT("  PPO             : Gamma=%.4f Lambda=%.2f LRpi=%.6f LRv=%.5f Entropy=%.5f GradClip=%s(%.2f) | ThrustScalesWithHealth=%s"),
+        DiscountFactor, GaeLambda, LearningRatePolicy, LearningRateCritic, ActionEntropyWeight,
+        bUseGradNormMaxClipping ? TEXT("ON") : TEXT("OFF"), GradNormMax,
+        (DroneConfig && DroneConfig->bScaleMaxThrustWithHealth) ? TEXT("YES") : TEXT("NO"));
+
+    if (CurrentTrainingPhase == EDroneTrainingPhase::Phase1_PositionOnly && DroneConfig && !DroneConfig->bEnforceCalmPhase1Baseline
+        && (Wind > 0.f || FailChance > 0.f || StartDetach > 0.f || ImpactChance > 0.f))
     {
         UE_LOG(LogTemp, Error,
-            TEXT("[BaselineGuard] Phase 1 has non-zero disturbances configured in DroneConfig (bEnforceCalmPhase1Baseline=%s). Keep disturbances 0 for baseline hover/position calibration."),
-            (DroneConfig && DroneConfig->bEnforceCalmPhase1Baseline) ? TEXT("TRUE (suppressed)") : TEXT("FALSE (ACTIVE!)"));
+            TEXT("[BaselineGuard] Phase 1 disturbances are ACTIVE (bEnforceCalmPhase1Baseline=false). Enable it for a calm hover/position baseline."));
     }
     UE_LOG(LogTemp, Warning, TEXT("====================================================="));
 }
@@ -3352,8 +3248,7 @@ void ADroneTrainingManager::UpdateDisturbanceRecoveryMetrics(FDroneTrainingState
         return;
     }
 
-    const FRotator Rot = PhysBody->GetComponentRotation();
-    const float AbsTilt = FMath::Max(FMath::Abs(FMath::UnwindDegrees(Rot.Pitch)), FMath::Abs(FMath::UnwindDegrees(Rot.Roll)));
+    const float AbsTilt = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(PhysBody->GetUpVector().Z, -1.f, 1.f)));
     const float AngRateMag = PhysBody->GetPhysicsAngularVelocityInDegrees().Size();
     const float Speed = PhysBody->GetPhysicsLinearVelocity().Size();
 

@@ -2,7 +2,6 @@
 
 #include "CoreMinimal.h"
 #include "MyProject/AI/Drone/DroneControlContract.h"
-#include "MyProject/AI/Drone/DroneSensorComponent.h"
 #include "DroneTelemetryTypes.generated.h"
 
 UENUM(BlueprintType)
@@ -90,6 +89,13 @@ struct MYPROJECT_API FDroneThrusterSlotSnapshot
 
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
 	float ActualPitchGimbalDeg = 0.f;
+
+	/** Thruster gimbal limits (deg) so UIs can draw needles to scale. */
+	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
+	float MaxGimbalDeg = 15.f;
+
+	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
+	float MaxPitchGimbalDeg = 15.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
 	float MaxThrust = 0.f;
@@ -202,13 +208,6 @@ struct MYPROJECT_API FDroneTelemetrySnapshot
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
 	float DesiredHeadingErrorDeg = 0.f;
 
-	// --- Sensors ---
-	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
-	TArray<FDroneSensorRaySample> SensorRays;
-
-	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
-	FVector ClosestObstacleLocalDir = FVector(1.f, 1.f, 1.f);
-
 	// --- Fixed 4 Thruster Slots ---
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
 	TArray<FDroneThrusterSlotSnapshot> Thrusters;
@@ -258,7 +257,7 @@ struct MYPROJECT_API FDroneTelemetrySnapshot
 	float RewardSpinTerm = 0.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
-	float RewardSensorTerm = 0.f;
+	float RewardFacingTerm = 0.f;
 
 	UPROPERTY(BlueprintReadOnly, Category = "Telemetry")
 	FString LastTerminationReason = TEXT("None");

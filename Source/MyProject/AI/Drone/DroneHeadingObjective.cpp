@@ -1,52 +1,87 @@
 #include "DroneHeadingObjective.h"
 #include "DronePawn.h"
-#include "Components/PrimitiveComponent.h"
 
 namespace DroneHeadingObjective
 {
+	namespace
+	{
+		/** Resolves the world point the heading objective tracks. Returns false while holding heading. */
+		bool ResolveHeadingReference(
+			const ADronePawn* Drone,
+			bool bHasLookAt,
+			const FVector& LookAtWorld,
+			const FVector& NavigationTargetWorld,
+			bool& bOutUsesLookAt)
+		{
+			bOutUsesLookAt = false;
+			if (!Drone)
+			{
+				return false;
+			}
+
+			const FVector Loc = Drone->GetActorLocation();
+			if (bHasLookAt)
+			{
+				const FVector ToLook(LookAtWorld.X - Loc.X, LookAtWorld.Y - Loc.Y, 0.f);
+				if (!ToLook.IsNearlyZero())
+				{
+					bOutUsesLookAt = true;
+					return true;
+				}
+			}
+
+			const FVector ToNav(NavigationTargetWorld.X - Loc.X, NavigationTargetWorld.Y - Loc.Y, 0.f);
+			return ToNav.SizeSquared() > FMath::Square(HoldHeadingInsideXYRadiusCm);
+		}
+	}
+
 	FVector GetDesiredFacingDirectionXY(
 		const ADronePawn* Drone,
 		bool bHasLookAt,
 		const FVector& LookAtWorld,
 		const FVector& NavigationTargetWorld)
 	{
-		if (Drone && bHasLookAt)
+		bool bUsesLookAt = false;
+		if (ResolveHeadingReference(Drone, bHasLookAt, LookAtWorld, NavigationTargetWorld, bUsesLookAt))
 		{
 			const FVector Loc = Drone->GetActorLocation();
-			FVector ToLook(LookAtWorld.X - Loc.X, LookAtWorld.Y - Loc.Y, 0.f);
-			if (!ToLook.IsNearlyZero())
-			{
-				return ToLook.GetSafeNormal();
-			}
+			const FVector& Ref = bUsesLookAt ? LookAtWorld : NavigationTargetWorld;
+			const FVector ToRef(Ref.X - Loc.X, Ref.Y - Loc.Y, 0.f);
+			return ToRef.GetSafeNormal();
 		}
 
-		FVector VelXY = FVector::ZeroVector;
-		if (Drone)
-		{
-			if (UPrimitiveComponent* PhysBody = const_cast<UPrimitiveComponent*>(Drone->GetPhysicsBody()))
-			{
-				const FVector V = PhysBody->GetPhysicsLinearVelocity();
-				VelXY = FVector(V.X, V.Y, 0.f);
-			}
-		}
-
-		const float MinSq = MinHorizontalSpeedCmForVelocityHeading * MinHorizontalSpeedCmForVelocityHeading;
-		if (VelXY.SizeSquared() > MinSq)
-		{
-			return VelXY.GetSafeNormal();
-		}
-
-		if (Drone)
-		{
-			const FVector Loc = Drone->GetActorLocation();
-			FVector ToNav(NavigationTargetWorld.X - Loc.X, NavigationTargetWorld.Y - Loc.Y, 0.f);
-			if (!ToNav.IsNearlyZero())
-			{
-				return ToNav.GetSafeNormal();
-			}
-		}
-
+		// Hold current heading (zero error).
 		return GetActorForwardDirectionXY(Drone);
+	}
+
+	float GetDesiredHeadingRateDegPerSec(
+		const ADronePawn* Drone,
+		const FVector& DroneVelocityWorld,
+		bool bHasLookAt,
+		const FVector& LookAtWorld,
+		const FVector& LookAtVelocityWorld,
+		const FVector& NavigationTargetWorld,
+		const FVector& NavigationTargetVelocityWorld)
+	{
+		bool bUsesLookAt = false;
+		if (!ResolveHeadingReference(Drone, bHasLookAt, LookAtWorld, NavigationTargetWorld, bUsesLookAt))
+		{
+			return 0.f;
+		}
+
+		const FVector Loc = Drone->GetActorLocation();
+		const FVector& RefPos = bUsesLookAt ? LookAtWorld : NavigationTargetWorld;
+		const FVector& RefVel = bUsesLookAt ? LookAtVelocityWorld : NavigationTargetVelocityWorld;
+
+		const float Rx = RefPos.X - Loc.X;
+		const float Ry = RefPos.Y - Loc.Y;
+		const float Vx = RefVel.X - DroneVelocityWorld.X;
+		const float Vy = RefVel.Y - DroneVelocityWorld.Y;
+		const float RangeSq = FMath::Max(Rx * Rx + Ry * Ry, FMath::Square(MinBearingRateDistanceCm));
+
+		// d/dt atan2(Ry, Rx) = (Rx*Vy - Ry*Vx) / |R|^2  (positive = toward +Y = UE yaw-positive)
+		const float RateRadPerSec = (Rx * Vy - Ry * Vx) / RangeSq;
+		return FMath::RadiansToDegrees(RateRadPerSec);
 	}
 
 	FVector GetActorForwardDirectionXY(const ADronePawn* Drone)
@@ -77,19 +112,20 @@ namespace DroneHeadingObjective
 
 	float GetHorizontalFacingErrorDegrees(const ADronePawn* Drone, const FVector& DesiredLookDirXY)
 	{
+		return FMath::RadiansToDegrees(FMath::Abs(GetSignedHorizontalFacingErrorRadians(Drone, DesiredLookDirXY)));
+	}
+
+	float GetSignedHorizontalFacingErrorRadians(const ADronePawn* Drone, const FVector& DesiredLookDirXY)
+	{
 		const FVector Fxy = GetActorForwardDirectionXY(Drone);
-		FVector D = DesiredLookDirXY;
-		D.Z = 0.f;
-		if (!D.IsNearlyZero(1e-3f))
+		FVector D(DesiredLookDirXY.X, DesiredLookDirXY.Y, 0.f);
+		if (!D.Normalize(1e-6f))
 		{
-			D.Normalize();
-		}
-		else
-		{
-			D = FVector::ForwardVector;
+			return 0.f;
 		}
 
-		const float Dot = FMath::Clamp(FVector::DotProduct(Fxy, D), -1.f, 1.f);
-		return FMath::RadiansToDegrees(FMath::Acos(Dot));
+		const float Dot = FMath::Clamp(Fxy.X * D.X + Fxy.Y * D.Y, -1.f, 1.f);
+		const float CrossZ = Fxy.X * D.Y - Fxy.Y * D.X;
+		return FMath::Atan2(CrossZ, Dot);
 	}
 }

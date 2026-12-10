@@ -113,6 +113,10 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "AI|Detection")
 	void ReportDamageSense(const FVector& ShotSourceLocation, AActor* OptionalSourceActor);
 
+	/** Called by the pawn when it dies: stops the behavior tree, movement, focus, perception and ticking. */
+	UFUNCTION(BlueprintCallable, Category = "AI|Lifecycle")
+	void HandleControlledPawnDeath();
+
 	/** Evaluates two-layer BT + GameplayManager inference health. */
 	UFUNCTION(BlueprintCallable, Category = "AI|Diagnostics")
 	FDronePilotDiagnosticReport BuildPilotDiagnosticReport() const;

@@ -76,6 +76,8 @@ void UThrusterComponent::ConfigureAssemblyPresentation()
         VisualRelToPivot,
         SmokeAsset,
         SmokeRel);
+
+    ConfigureExhaustPresentation();
 }
 
 void UThrusterComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -86,6 +88,7 @@ void UThrusterComponent::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& O
 	DOREPLIFETIME(UThrusterComponent, ReplicatedPitchGimbalTarget);
 	DOREPLIFETIME(UThrusterComponent, ReplicatedSmokeActive);
 	DOREPLIFETIME(UThrusterComponent, ThrusterAssemblyActor);
+	DOREPLIFETIME(UThrusterComponent, ReplicatedThrottle);
 }
 
 EDroneThrusterSlot UThrusterComponent::GetResolvedSlotId() const
@@ -274,6 +277,10 @@ void UThrusterComponent::SpawnOrSyncThrusterAssembly()
 		SmokeAsset,
 		SmokeRel);
 
+	ConfigureExhaustPresentation();
+
+	ThrusterAssemblyActor->SetCollisionOptions(bAssemblyNoCollision, bAssemblyNoCollision && bAssemblyNoCollisionWhenDetached);
+
 	ThrusterAssemblyActor->AttachAndConstrainToHull(
 		CachedHullBody,
 		this,
@@ -309,6 +316,13 @@ void UThrusterComponent::DisableLegacyPawnComponentsForAssembly()
 	{
 		SmokeNiagaraComponent->DeactivateImmediate();
 		SmokeNiagaraComponent->SetActive(false, true);
+	}
+
+	// The Blueprint exhaust component is only a placement/asset reference once the assembly owns the exhaust.
+	if (ExhaustPlacementComponent)
+	{
+		ExhaustPlacementComponent->DeactivateImmediate();
+		ExhaustPlacementComponent->SetActive(false, true);
 	}
 }
 
@@ -377,6 +391,127 @@ void UThrusterComponent::SetThrusterVfx(UNiagaraComponent* InNiagaraComp)
 	SetThrusterSmokeVfx(InNiagaraComp);
 }
 
+void UThrusterComponent::SetThrusterExhaustVfx(UNiagaraComponent* InNiagaraComp)
+{
+	ExhaustPlacementComponent = InNiagaraComp;
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ConfigureExhaustPresentation();
+		if (ExhaustPlacementComponent)
+		{
+			ExhaustPlacementComponent->DeactivateImmediate();
+			ExhaustPlacementComponent->SetActive(false, true);
+		}
+	}
+}
+
+FTransform UThrusterComponent::ComputeExhaustRelativeToPivot() const
+{
+	// GimbalVisualPivot on the assembly shares this component's pivot frame (thrust = local +Z).
+	if (ExhaustPlacementComponent)
+	{
+		return ExhaustPlacementComponent->GetComponentTransform().GetRelativeTransform(GetGimbalPivotWorldTransform());
+	}
+
+	// Default: at the thrust center, local +Z flipped to point along the exhaust (opposite the thrust).
+	const FQuat ExhaustQuat = FQuat(FRotator(180.f, 0.f, 0.f)) * FQuat(ExhaustRotationOffset);
+	return FTransform(ExhaustQuat, ResolvedThrustCenterOffsetFromPivot + ExhaustLocalOffset, FVector::OneVector);
+}
+
+void UThrusterComponent::ConfigureExhaustPresentation()
+{
+	if (!ThrusterAssemblyActor || !IsValid(ThrusterAssemblyActor))
+	{
+		return;
+	}
+
+	UNiagaraSystem* Asset = (ExhaustPlacementComponent && ExhaustPlacementComponent->GetAsset())
+		? ExhaustPlacementComponent->GetAsset()
+		: ExhaustVfxAsset;
+	ThrusterAssemblyActor->ConfigureExhaustPresentation(Asset, ComputeExhaustRelativeToPivot());
+	SmoothedExhaustThrottle = 0.f;
+}
+
+void UThrusterComponent::SetVisualThrottle(float Throttle)
+{
+	VisualThrottle = FMath::IsFinite(Throttle) ? FMath::Clamp(Throttle, 0.f, 1.f) : 0.f;
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		ReplicatedThrottle = static_cast<uint8>(FMath::Clamp(FMath::RoundToInt(VisualThrottle * 255.f), 0, 255));
+	}
+}
+
+void UThrusterComponent::StopExhaustVfx()
+{
+	VisualThrottle = 0.f;
+	SmoothedExhaustThrottle = 0.f;
+	if (GetOwnerRole() == ROLE_Authority)
+	{
+		ReplicatedThrottle = 0;
+	}
+
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ThrusterAssemblyActor->SetExhaustState(false, 0.f, NAME_None, 1.f, true);
+	}
+	else if (ExhaustPlacementComponent)
+	{
+		ExhaustPlacementComponent->DeactivateImmediate();
+	}
+}
+
+void UThrusterComponent::UpdateExhaustVfx(float DeltaTime)
+{
+	if (GetNetMode() == NM_DedicatedServer)
+	{
+		return;
+	}
+
+	const bool bAuthority = (GetOwnerRole() == ROLE_Authority);
+	const bool bCanThrust = !bIsDetached && IsOperational();
+	const float TargetThrottle = bCanThrust
+		? (bAuthority ? VisualThrottle : static_cast<float>(ReplicatedThrottle) / 255.f)
+		: 0.f;
+
+	SmoothedExhaustThrottle = (ExhaustThrottleSmoothingSpeed > 0.f)
+		? FMath::FInterpTo(SmoothedExhaustThrottle, TargetThrottle, DeltaTime, ExhaustThrottleSmoothingSpeed)
+		: TargetThrottle;
+
+	// Stop as soon as the thruster is not being used; the smoothing only shapes the ramp while it is.
+	const float MinThrottle = FMath::Clamp(ExhaustMinThrottle, 0.f, 0.99f);
+	const bool bEmit = bCanThrust && TargetThrottle >= MinThrottle && SmoothedExhaustThrottle >= MinThrottle;
+
+	const float Alpha = FMath::Clamp((SmoothedExhaustThrottle - MinThrottle) / FMath::Max(1.f - MinThrottle, KINDA_SMALL_NUMBER), 0.f, 1.f);
+	const float LengthScale = bScaleExhaustWithThrottle ? FMath::Lerp(ExhaustLengthScaleMin, ExhaustLengthScaleMax, Alpha) : 1.f;
+
+	if (ThrusterAssemblyActor && IsValid(ThrusterAssemblyActor))
+	{
+		ThrusterAssemblyActor->SetExhaustState(bEmit, SmoothedExhaustThrottle, ExhaustThrottleParameterName, LengthScale);
+		return;
+	}
+
+	// Legacy (no assembly actor): drive the Blueprint component directly (no stretching, it has no base scale cache).
+	if (ExhaustPlacementComponent && ExhaustPlacementComponent->GetAsset())
+	{
+		if (!bEmit)
+		{
+			if (ExhaustPlacementComponent->IsActive())
+			{
+				ExhaustPlacementComponent->Deactivate();
+			}
+			return;
+		}
+		if (!ExhaustPlacementComponent->IsActive())
+		{
+			ExhaustPlacementComponent->Activate(true);
+		}
+		if (!ExhaustThrottleParameterName.IsNone())
+		{
+			ExhaustPlacementComponent->SetVariableFloat(ExhaustThrottleParameterName, SmoothedExhaustThrottle);
+		}
+	}
+}
+
 void UThrusterComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -393,6 +528,8 @@ void UThrusterComponent::TickComponent(float DeltaTime, ELevelTick TickType, FAc
 
 		UpdateVisualGimbalPresentation();
 	}
+
+	UpdateExhaustVfx(DeltaTime);
 
 	if (bDrawGimbalDebug && GetWorld())
 	{
@@ -664,6 +801,7 @@ void UThrusterComponent::DetachAndFallFromPreHealth(float PreDetachHealthForSmok
 	bIsDetached = true;
 	Health = 0.f;
 	ReplicatedSmokeActive = bKeepSmokeOnDebris;
+	StopExhaustVfx();
 
 	RefreshNormalizedHealth();
 
@@ -788,6 +926,7 @@ void UThrusterComponent::ResetForTraining()
 		}
 		else
 		{
+			ThrusterAssemblyActor->SetCollisionOptions(bAssemblyNoCollision, bAssemblyNoCollision && bAssemblyNoCollisionWhenDetached);
 			ThrusterAssemblyActor->ResetAssemblyToMount(HullBody, GetAssemblyBodyWorldTransform(), AssemblyMassKg, AssemblyCollisionExtentCm);
 		}
 		DisableLegacyPawnComponentsForAssembly();

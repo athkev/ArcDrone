@@ -50,6 +50,58 @@ ADroneThrusterAssembly::ADroneThrusterAssembly()
 	SmokeVfxComponent = CreateDefaultSubobject<UNiagaraComponent>(TEXT("SmokeVfx"));
 	SmokeVfxComponent->SetupAttachment(WholeThrusterVisual);
 	SmokeVfxComponent->bAutoActivate = false;
+
+	ExhaustVfxComponent = CreateDefaultSubobject<UNiagaraComponent>(TEXT("ExhaustVfx"));
+	ExhaustVfxComponent->SetupAttachment(GimbalVisualPivot);
+	ExhaustVfxComponent->bAutoActivate = false;
+}
+
+void ADroneThrusterAssembly::ConfigureExhaustPresentation(UNiagaraSystem* ExhaustAsset, const FTransform& ExhaustRelativeToPivot)
+{
+	if (!ExhaustVfxComponent)
+	{
+		return;
+	}
+
+	bHasExhaustAsset = (ExhaustAsset != nullptr);
+	ExhaustVfxComponent->DeactivateImmediate();
+	if (ExhaustAsset)
+	{
+		ExhaustVfxComponent->SetAsset(ExhaustAsset);
+	}
+	ExhaustBaseScale = ExhaustRelativeToPivot.GetScale3D();
+	ExhaustVfxComponent->SetRelativeTransform(ExhaustRelativeToPivot);
+}
+
+void ADroneThrusterAssembly::SetExhaustState(bool bEmit, float Throttle, FName ParamName, float LengthScale, bool bImmediate)
+{
+	if (!ExhaustVfxComponent || !bHasExhaustAsset)
+	{
+		return;
+	}
+
+	if (!bEmit)
+	{
+		if (bImmediate)
+		{
+			ExhaustVfxComponent->DeactivateImmediate();
+		}
+		else if (ExhaustVfxComponent->IsActive())
+		{
+			ExhaustVfxComponent->Deactivate(); // Stop spawning; live particles finish naturally.
+		}
+		return;
+	}
+
+	if (!ExhaustVfxComponent->IsActive())
+	{
+		ExhaustVfxComponent->Activate(true);
+	}
+	if (!ParamName.IsNone())
+	{
+		ExhaustVfxComponent->SetVariableFloat(ParamName, FMath::Clamp(Throttle, 0.f, 1.f));
+	}
+	ExhaustVfxComponent->SetRelativeScale3D(FVector(ExhaustBaseScale.X, ExhaustBaseScale.Y, ExhaustBaseScale.Z * LengthScale));
 }
 
 void ADroneThrusterAssembly::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -57,6 +109,8 @@ void ADroneThrusterAssembly::GetLifetimeReplicatedProps(TArray<FLifetimeProperty
 	Super::GetLifetimeReplicatedProps(OutLifetimeProps);
 	DOREPLIFETIME(ADroneThrusterAssembly, bAssemblyDetached);
 	DOREPLIFETIME(ADroneThrusterAssembly, SlotId);
+	DOREPLIFETIME(ADroneThrusterAssembly, bNoCollisionWhileAttached);
+	DOREPLIFETIME(ADroneThrusterAssembly, bNoCollisionWhenDetached);
 }
 
 void ADroneThrusterAssembly::ConfigureVisualPresentation(
@@ -205,6 +259,7 @@ void ADroneThrusterAssembly::ReleaseConstraintAndDetach(
 	}
 
 	bAssemblyDetached = true;
+	SetExhaustState(false, 0.f, NAME_None, 1.f, true);
 
 	// Break fixed constraint exactly once so the assembly becomes an independent rigid body.
 	if (FixedConstraint)
@@ -248,6 +303,11 @@ void ADroneThrusterAssembly::OnRep_AssemblyDetached()
         return;
     }
 
+    if (bAssemblyDetached)
+    {
+        SetExhaustState(false, 0.f, NAME_None, 1.f, true);
+    }
+
     // The server simulates the detached rigid body.
     // Clients receive its replicated movement.
     if (ThrusterPhysicsBody)
@@ -289,10 +349,48 @@ void ADroneThrusterAssembly::ConfigureConstraintSettings(UPrimitiveComponent* Hu
 	FixedConstraint->SetConstrainedComponents(HullBody, NAME_None, ThrusterPhysicsBody, NAME_None);
 }
 
+void ADroneThrusterAssembly::SetCollisionOptions(bool bInNoCollisionWhileAttached, bool bInNoCollisionWhenDetached)
+{
+    bNoCollisionWhileAttached = bInNoCollisionWhileAttached;
+    bNoCollisionWhenDetached = bInNoCollisionWhenDetached;
+
+    if (bAssemblyDetached)
+    {
+        ApplyDetachedDebrisCollisionState();
+    }
+    else
+    {
+        ApplyAttachedCollisionState();
+    }
+}
+
+void ADroneThrusterAssembly::ApplyIgnoreAllCollisionState()
+{
+    if (!ThrusterPhysicsBody)
+    {
+        return;
+    }
+
+    // NOT the "NoCollision" profile / ECollisionEnabled::NoCollision: a body without physics collision cannot
+    // simulate, which would break the fixed constraint and drop the assembly's mass from the drone.
+    ThrusterPhysicsBody->SetCollisionProfileName(TEXT("PhysicsActor"));
+    ThrusterPhysicsBody->SetCollisionEnabled(
+        HasAuthority()
+            ? ECollisionEnabled::PhysicsOnly
+            : ECollisionEnabled::NoCollision);
+    ThrusterPhysicsBody->SetCollisionResponseToAllChannels(ECR_Ignore);
+}
+
 void ADroneThrusterAssembly::ApplyAttachedCollisionState()
 {
     if (!ThrusterPhysicsBody)
     {
+        return;
+    }
+
+    if (bNoCollisionWhileAttached)
+    {
+        ApplyIgnoreAllCollisionState();
         return;
     }
 
@@ -314,6 +412,12 @@ void ADroneThrusterAssembly::ApplyDetachedDebrisCollisionState()
 {
 	if (!ThrusterPhysicsBody)
     {
+        return;
+    }
+
+    if (bNoCollisionWhenDetached)
+    {
+        ApplyIgnoreAllCollisionState(); // debris will fall through the world
         return;
     }
 

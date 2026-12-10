@@ -1,4 +1,5 @@
 #include "DroneAIController.h"
+#include "BrainComponent.h"
 #include "Perception/AIPerceptionComponent.h"
 #include "Perception/AISenseConfig_Sight.h"
 #include "Perception/AISense_Sight.h"
@@ -125,6 +126,25 @@ void ADroneAIController::OnPossess(APawn* InPawn)
 	{
 		bBlackboardContractValid = ValidateBlackboardContract(BB->GetBlackboardAsset());
 	}
+}
+
+void ADroneAIController::HandleControlledPawnDeath()
+{
+	if (UBrainComponent* Brain = GetBrainComponent())
+	{
+		Brain->StopLogic(TEXT("Pawn died"));
+	}
+	StopMovement();
+	ClearFocus(EAIFocusPriority::Gameplay);
+
+	ResetPerceptionAndBlackboardState();
+	if (DronePerceptionComp)
+	{
+		DronePerceptionComp->ForgetAll();
+		DronePerceptionComp->Deactivate();
+	}
+
+	SetActorTickEnabled(false);
 }
 
 void ADroneAIController::OnUnPossess()

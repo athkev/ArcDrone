@@ -1,5 +1,7 @@
 #include "DroneMovementComponent.h"
 #include "DronePawn.h"
+#include "DroneThrusterAssembly.h"
+#include "Components/BoxComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/Pawn.h"
 #include "PhysicsEngine/BodyInstance.h"
@@ -301,6 +303,13 @@ FVector UDroneMovementComponent::GetSlotLastAppliedForceWorld(int32 SlotIndex) c
 
 float UDroneMovementComponent::ComputeHoverTrimThrottle(bool* bOutHoverFeasible) const
 {
+	TArray<float> UnusedPerSlotTrims;
+	return ComputeHoverTrimThrottles(UnusedPerSlotTrims, bOutHoverFeasible);
+}
+
+float UDroneMovementComponent::ComputeHoverTrimThrottles(TArray<float>& OutPerSlotTrims, bool* bOutHoverFeasible,
+	bool* bOutUsedMomentBalance) const
+{
 	float SystemMassKg = 4.0f;
 	if (const ADronePawn* Drone = Cast<ADronePawn>(GetOwner()))
 	{
@@ -324,7 +333,92 @@ float UDroneMovementComponent::ComputeHoverTrimThrottle(bool* bOutHoverFeasible)
 		}
 	}
 
-	return FDroneControlContract::ComputeHoverTrimThrottle(SystemMassKg, GravityMag, TotalVerticalMaxThrust, bOutHoverFeasible);
+	bool bLiftFeasible = true;
+	const float CollectiveTrim = FDroneControlContract::ComputeHoverTrimThrottle(SystemMassKg, GravityMag, TotalVerticalMaxThrust, &bLiftFeasible);
+
+	OutPerSlotTrims.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+	bool bAsymmetric = false;
+	for (int32 i = 0; i < ThrusterStates.Num() && i < DroneSchemaConstants::NumThrusterSlots; ++i)
+	{
+		const UThrusterComponent* Thr = ThrusterStates[i].Component;
+		const bool bOp = Thr && Thr->IsOperational();
+		OutPerSlotTrims[i] = bOp ? CollectiveTrim : 0.f;
+		if (Thr && (!bOp || Thr->GetEffectiveThrustAuthorityNormalized() < 1.f - KINDA_SMALL_NUMBER))
+		{
+			bAsymmetric = true;
+		}
+	}
+
+	bool bMomentFeasible = true;
+	bool bUsedMomentBalance = false;
+	if (bUseMomentBalancedHoverTrim && bAsymmetric && RootPrim && ThrusterStates.Num() == DroneSchemaConstants::NumThrusterSlots)
+	{
+		// System COM = hull COM + still-attached thruster assemblies (detached debris no longer counts).
+		const float HullMass = FMath::Max(RootPrim->GetMass(), 0.01f);
+		FVector WeightedCOM = RootPrim->GetCenterOfMass() * HullMass;
+		float TotalMass = HullMass;
+		for (const FDroneThrusterState& State : ThrusterStates)
+		{
+			const UThrusterComponent* Thr = State.Component;
+			if (!Thr || Thr->IsDetached())
+			{
+				continue;
+			}
+			if (Thr->ThrusterAssemblyActor && Thr->ThrusterAssemblyActor->ThrusterPhysicsBody)
+			{
+				const float M = Thr->ThrusterAssemblyActor->GetAssemblyMassKg();
+				WeightedCOM += Thr->ThrusterAssemblyActor->ThrusterPhysicsBody->GetCenterOfMass() * M;
+				TotalMass += M;
+			}
+			else if (Thr->CollisionProxy && Thr->CollisionProxy->IsSimulatingPhysics())
+			{
+				const float M = Thr->CollisionProxy->GetMass();
+				WeightedCOM += Thr->CollisionProxy->GetCenterOfMass() * M;
+				TotalMass += M;
+			}
+		}
+		const FVector SystemCOMWorld = WeightedCOM / TotalMass;
+
+		const FTransform BodyTransform = RootPrim->GetComponentTransform();
+		const FVector SystemCOMBody = BodyTransform.InverseTransformPositionNoScale(SystemCOMWorld);
+
+		TArray<FVector> DirsBody;
+		TArray<FVector> ArmsBody;
+		TArray<float> MaxThrusts;
+		DirsBody.Init(FVector::UpVector, DroneSchemaConstants::NumThrusterSlots);
+		ArmsBody.Init(FVector::ZeroVector, DroneSchemaConstants::NumThrusterSlots);
+		MaxThrusts.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+		for (int32 i = 0; i < DroneSchemaConstants::NumThrusterSlots; ++i)
+		{
+			const UThrusterComponent* Thr = ThrusterStates[i].Component;
+			if (!Thr || !Thr->IsOperational())
+			{
+				continue;
+			}
+			DirsBody[i] = BodyTransform.InverseTransformVectorNoScale(Thr->GetThrustVectorForAnglesDeg(0.f, 0.f));
+			ArmsBody[i] = BodyTransform.InverseTransformPositionNoScale(Thr->GetThrustApplicationWorldLocationForAnglesDeg(0.f, 0.f)) - SystemCOMBody;
+			MaxThrusts[i] = Thr->MaxThrust * Thr->GetEffectiveThrustAuthorityNormalized();
+		}
+
+		TArray<float> BalancedTrims;
+		bMomentFeasible = FDroneControlContract::ComputeMomentBalancedHoverTrims(
+			DirsBody, ArmsBody, MaxThrusts, SystemMassKg * GravityMag, BalancedTrims);
+		if (bMomentFeasible)
+		{
+			OutPerSlotTrims = BalancedTrims;
+			bUsedMomentBalance = true;
+		}
+	}
+
+	if (bOutHoverFeasible)
+	{
+		*bOutHoverFeasible = bLiftFeasible && bMomentFeasible;
+	}
+	if (bOutUsedMomentBalance)
+	{
+		*bOutUsedMomentBalance = bUsedMomentBalance;
+	}
+	return CollectiveTrim;
 }
 
 void UDroneMovementComponent::ResyncDesiredArrays()
@@ -367,11 +461,13 @@ void UDroneMovementComponent::ResetMovementState()
 		}
 	}
 
-	const float HoverTrim = ComputeHoverTrimThrottle();
-	for (FDroneThrusterState& State : ThrusterStates)
+	TArray<float> PerSlotTrims;
+	ComputeHoverTrimThrottles(PerSlotTrims);
+	for (int32 i = 0; i < ThrusterStates.Num(); ++i)
 	{
+		FDroneThrusterState& State = ThrusterStates[i];
 		const bool bOp = State.Component && State.Component->IsOperational();
-		const float NeutralThrottle = bOp ? HoverTrim : 0.f;
+		const float NeutralThrottle = (bOp && PerSlotTrims.IsValidIndex(i)) ? PerSlotTrims[i] : 0.f;
 		State.DesiredThrottle = NeutralThrottle;
 		State.CurrentThrottle = NeutralThrottle;
 		State.DesiredGimbalTarget = 0.f;
@@ -460,6 +556,7 @@ void UDroneMovementComponent::ApplyThrusterForces()
 			State.LastAppliedForceWorldLocation = FVector::ZeroVector;
 			if (Thr && Thr->IsActive())
 			{
+				Thr->StopExhaustVfx(); // The component stops ticking below, so stop the exhaust explicitly.
 				Thr->SetActive(false);
 				Thr->SetVisibility(false, true);
 			}
@@ -485,6 +582,7 @@ void UDroneMovementComponent::ApplyThrusterForces()
 			Thr->SetGimbalTargets(State.CurrentGimbalTarget, State.CurrentPitchGimbalTarget);
 		}
 
+		Thr->SetVisualThrottle(State.CurrentThrottle);
 		const float ThrustVal = Thr->GetAppliedThrust(State.CurrentThrottle);
 		const float AppliedYawDeg = State.CurrentGimbalTarget * FMath::Max(Thr->MaxGimbalAngle, 0.0f);
 		const float AppliedPitchDeg = State.CurrentPitchGimbalTarget * FMath::Max(Thr->MaxPitchGimbalAngle, 0.0f);

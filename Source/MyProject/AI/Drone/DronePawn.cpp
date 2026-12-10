@@ -1,6 +1,5 @@
 #include "DronePawn.h"
 #include "ThrusterComponent.h"
-#include "DroneSensorComponent.h"
 #include "DroneThrusterAssembly.h"
 #include "Components/LightComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -14,8 +13,16 @@
 #include "MyProject/AI/Drone/DroneWeaponComponent.h"
 #include "MyProject/AI/Telemetry/DroneTelemetrySamplerComponent.h"
 #include "MyProject/AI/Telemetry/DroneTelemetryWidgets.h"
+#include "MyProject/AI/Telemetry/DroneReelHUD.h"
 #include "Net/UnrealNetwork.h"
 #include "NiagaraComponent.h"
+#include "NiagaraFunctionLibrary.h"
+#include "NiagaraSystem.h"
+#include "AIController.h"
+#include "BrainComponent.h"
+#include "Components/BoxComponent.h"
+#include "Components/LightComponent.h"
+#include "MyProject/AI/Drone/DroneProjectile.h"
 #include "Sound/SoundBase.h"
 
 ADronePawn::ADronePawn()
@@ -49,6 +56,7 @@ void ADronePawn::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifeti
 {
     Super::GetLifetimeReplicatedProps(OutLifetimeProps);
     DOREPLIFETIME(ADronePawn, BehaviorLightNetState);
+    DOREPLIFETIME(ADronePawn, bIsDead);
 }
 
 void ADronePawn::BeginPlay()
@@ -64,6 +72,13 @@ void ADronePawn::BeginPlay()
         if (UDroneWeaponComponent* RuntimeWeaponComp = GetWeaponComponent())
         {
             RuntimeWeaponComp->ForceResetState();
+        }
+
+        // Hull hit events drive the high-speed-impact rule for fragile (thruster-lost) drones.
+        if (UPrimitiveComponent* PhysBody = GetPhysicsBody())
+        {
+            PhysBody->SetNotifyRigidBodyCollision(true);
+            PhysBody->OnComponentHit.AddUniqueDynamic(this, &ADronePawn::OnHullHit);
         }
     }
 
@@ -189,12 +204,19 @@ void ADronePawn::ApplyPhysicsProfileCalibration(const FDronePhysicsProfile& InPr
         MeshComp->SetLinearDamping(FMath::Max(PhysicsProfile.LinearDamping, 0.f));
         MeshComp->SetAngularDamping(FMath::Max(PhysicsProfile.AngularDamping, 0.f));
     }
+}
 
-    if (UDroneSensorComponent* Sensor = FindComponentByClass<UDroneSensorComponent>())
+void ADronePawn::ApplyThrusterDamageModel(bool bScaleMaxThrustWithHealth, float MinDegradedThrustFraction)
+{
+    TArray<UThrusterComponent*> Thrusters;
+    GetComponents<UThrusterComponent>(Thrusters);
+    for (UThrusterComponent* Thruster : Thrusters)
     {
-        Sensor->DroneRadius = GetNavigationEnvelopeRadiusCm();
-        Sensor->EnvelopeExtentsCm = PhysicsProfile.CollisionEnvelopeExtentsCm;
-        Sensor->bUseDirectionalEnvelope = PhysicsProfile.bUseDirectionalSensorEnvelope;
+        if (Thruster)
+        {
+            Thruster->bScaleMaxThrustWithHealth = bScaleMaxThrustWithHealth;
+            Thruster->MinDegradedThrustFraction = FMath::Clamp(MinDegradedThrustFraction, 0.f, 1.f);
+        }
     }
 }
 
@@ -272,6 +294,34 @@ void ADronePawn::ToggleTelemetryDashboard()
     ActiveDashboardWidget->ToggleDashboardVisibility();
 }
 
+void ADronePawn::ToggleReelHUD()
+{
+    UWorld* World = GetWorld();
+    if (!World)
+    {
+        return;
+    }
+
+    if (!ActiveReelHUDWidget || !IsValid(ActiveReelHUDWidget))
+    {
+        APlayerController* PC = UGameplayStatics::GetPlayerController(World, 0);
+        if (!PC)
+        {
+            return;
+        }
+        ActiveReelHUDWidget = CreateWidget<UDroneReelHUDWidget>(PC, UDroneReelHUDWidget::StaticClass());
+        if (ActiveReelHUDWidget)
+        {
+            ActiveReelHUDWidget->bAutoBindToViewTarget = false; // stay on THIS drone
+            ActiveReelHUDWidget->BindToDrone(this);
+            ActiveReelHUDWidget->AddToViewport(5);
+        }
+        return;
+    }
+
+    ActiveReelHUDWidget->ToggleHUD();
+}
+
 void ADronePawn::ToggleTelemetryRecording()
 {
     UDroneTelemetrySamplerComponent* Sampler = FindComponentByClass<UDroneTelemetrySamplerComponent>();
@@ -322,6 +372,7 @@ float ADronePawn::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent
 {
     // 1. Only process damage on the Server
     if (GetLocalRole() != ROLE_Authority) return 0.f;
+    if (bIsDead) return 0.f;
 
     const float ActualDamage = Super::TakeDamage(DamageAmount, DamageEvent, EventInstigator, DamageCauser);
     
@@ -383,28 +434,346 @@ float ADronePawn::TakeDamage(float DamageAmount, FDamageEvent const& DamageEvent
     return ActualDamage;
 }
 
+void ADronePawn::ResetBodyHealth()
+{
+    BodyHealth = BodyMaxHealth;
+    bLethalEventPending = false;
+    PendingLethalReason = NAME_None;
+    PendingImpactDeathReason = NAME_None;
+    GroundHazardTimeSec = 0.f;
+}
+
 void ADronePawn::ModifyBodyHealth(float Delta)
 {
-    const float PrevBodyHealth = BodyHealth;
-    BodyHealth = FMath::Clamp(BodyHealth + Delta, 0.f, BodyMaxHealth);
-
-    if (BodyHealth > 0.f)
+    if (bIsDead)
     {
         return;
     }
 
-    if (HasAuthority() && PrevBodyHealth > KINDA_SMALL_NUMBER)
+    BodyHealth = FMath::Clamp(BodyHealth + Delta, 0.f, BodyMaxHealth);
+    if (BodyHealth <= 0.f)
     {
-        Multicast_PlayBodyExplosionFx();
+        Die(TEXT("BodyDestroyed"));
+    }
+}
+
+void ADronePawn::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+
+    if (!HasAuthority() || bIsDead)
+    {
+        return;
     }
 
+    if (!PendingImpactDeathReason.IsNone())
+    {
+        const FName Reason = PendingImpactDeathReason;
+        PendingImpactDeathReason = NAME_None;
+        Die(Reason);
+        if (bIsDead)
+        {
+            return;
+        }
+    }
+
+    // Actors tick in TG_PrePhysics: this is the velocity before this frame's collisions resolve.
+    if (UPrimitiveComponent* PhysBody = GetPhysicsBody())
+    {
+        PreStepLinearVelocity = PhysBody->GetPhysicsLinearVelocity();
+    }
+
+    TickGroundHazard(DeltaSeconds);
+}
+
+int32 ADronePawn::GetLostThrusterCount() const
+{
+    if (!MovementComp)
+    {
+        return 0;
+    }
+    int32 Lost = 0;
+    for (int32 SlotIdx = 0; SlotIdx < DroneSchemaConstants::NumThrusterSlots; ++SlotIdx)
+    {
+        Lost += MovementComp->IsSlotOperational(SlotIdx) ? 0 : 1;
+    }
+    return Lost;
+}
+
+bool ADronePawn::IsFragile() const
+{
+    return bApplyFragilityRules && GetLostThrusterCount() >= FMath::Max(MinLostThrustersForFragility, 1);
+}
+
+void ADronePawn::OnHullHit(UPrimitiveComponent* HitComponent, AActor* OtherActor, UPrimitiveComponent* OtherComp,
+    FVector NormalImpulse, const FHitResult& Hit)
+{
+    if (!HasAuthority() || bIsDead || !PendingImpactDeathReason.IsNone() || !IsFragile() || OtherActor == this)
+    {
+        return;
+    }
+
+    // Own thruster debris and projectiles (which apply their own damage) never count as crashes.
+    if (const ADroneThrusterAssembly* Assembly = Cast<ADroneThrusterAssembly>(OtherActor))
+    {
+        if (Assembly->GetOwner() == this)
+        {
+            return;
+        }
+    }
+    if (Cast<ADroneProjectile>(OtherActor))
+    {
+        return;
+    }
+
+    FVector Normal = Hit.ImpactNormal;
+    if (Normal.IsNearlyZero())
+    {
+        Normal = NormalImpulse.GetSafeNormal();
+    }
+    if (Normal.IsNearlyZero())
+    {
+        return;
+    }
+
+    // Closing speed along the contact normal; another drone's velocity counts (head-on collisions add up).
+    FVector OtherVelocity = FVector::ZeroVector;
+    if (Cast<ADronePawn>(OtherActor) && OtherComp && OtherComp->IsSimulatingPhysics())
+    {
+        OtherVelocity = OtherComp->GetPhysicsLinearVelocity();
+    }
+    const float ImpactSpeed = FMath::Abs(FVector::DotProduct(PreStepLinearVelocity - OtherVelocity, Normal.GetSafeNormal()));
+
+    if (ImpactSpeed >= LethalImpactSpeedCmSec)
+    {
+        UE_LOG(LogTemp, Log, TEXT("[Drone] %s fatal impact with %s at %.0f cm/s (lost thrusters: %d)"),
+            *GetName(), OtherActor ? *OtherActor->GetName() : TEXT("world"), ImpactSpeed, GetLostThrusterCount());
+        PendingImpactDeathReason = TEXT("HighSpeedImpact");
+    }
+}
+
+bool ADronePawn::IsTouchingGround() const
+{
+    const UPrimitiveComponent* PhysBody = GetPhysicsBody();
+    UWorld* World = GetWorld();
+    if (!PhysBody || !World)
+    {
+        return false;
+    }
+
+    static constexpr float ProbeRadiusCm = 15.f;
+    const float HalfHeight = FMath::Max(PhysicsProfile.CollisionEnvelopeExtentsCm.Z, ProbeRadiusCm);
+    const FVector Start = PhysBody->GetCenterOfMass();
+    const FVector End = Start - FVector(0.f, 0.f, HalfHeight + GroundCheckMarginCm);
+
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(DroneGroundHazardProbe), false, this);
+    TArray<UThrusterComponent*> Thrusters;
+    GetComponents<UThrusterComponent>(Thrusters);
+    for (const UThrusterComponent* Thr : Thrusters)
+    {
+        if (Thr && Thr->ThrusterAssemblyActor)
+        {
+            Params.AddIgnoredActor(Thr->ThrusterAssemblyActor);
+        }
+    }
+
+    FCollisionObjectQueryParams ObjectParams;
+    ObjectParams.AddObjectTypesToQuery(ECC_WorldStatic);
+    ObjectParams.AddObjectTypesToQuery(ECC_WorldDynamic);
+
+    FHitResult GroundHit;
+    return World->SweepSingleByObjectType(GroundHit, Start, End, FQuat::Identity, ObjectParams,
+        FCollisionShape::MakeSphere(ProbeRadiusCm), Params);
+}
+
+void ADronePawn::TickGroundHazard(float DeltaSeconds)
+{
+    UPrimitiveComponent* PhysBody = GetPhysicsBody();
+    if (!PhysBody || !IsFragile() || GroundDamagePerSec <= 0.f)
+    {
+        GroundHazardTimeSec = 0.f;
+        return;
+    }
+
+    const float TiltDeg = FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(PhysBody->GetUpVector().Z, -1.f, 1.f)));
+    const bool bFlipped = TiltDeg >= GroundFlippedTiltDeg;
+    const bool bStuck = PhysBody->GetPhysicsLinearVelocity().Size() < GroundStuckSpeedCmSec;
+
+    // Cheap checks first; the sweep only runs when flipped or slow.
+    if ((bFlipped || bStuck) && IsTouchingGround())
+    {
+        GroundHazardTimeSec += DeltaSeconds;
+        if (GroundHazardTimeSec >= GroundDamageGraceSec)
+        {
+            ModifyBodyHealth(-GroundDamagePerSec * DeltaSeconds);
+        }
+    }
+    else
+    {
+        GroundHazardTimeSec = 0.f;
+    }
+}
+
+bool ADronePawn::ConsumeLethalEvent(FName& OutReason)
+{
+    if (!bLethalEventPending)
+    {
+        return false;
+    }
+    OutReason = PendingLethalReason;
+    bLethalEventPending = false;
+    PendingLethalReason = NAME_None;
+    return true;
+}
+
+void ADronePawn::Die(FName Reason)
+{
+    if (!HasAuthority() || bIsDead)
+    {
+        return;
+    }
+
+    if (!bDeathEnabled)
+    {
+        // Training: record once; the training manager ends the episode and resets the drone.
+        if (!bLethalEventPending)
+        {
+            bLethalEventPending = true;
+            PendingLethalReason = Reason;
+        }
+        return;
+    }
+
+    bIsDead = true;
+    DeathReason = Reason;
+    BodyHealth = 0.f;
+    UE_LOG(LogTemp, Log, TEXT("[Drone] %s died (%s)"), *GetName(), *Reason.ToString());
+
+    // 1. Stop every brain driving this pawn: BT / perception, then the live policy.
+    if (ADroneAIController* DroneAI = Cast<ADroneAIController>(GetController()))
+    {
+        DroneAI->HandleControlledPawnDeath();
+    }
+    else if (AAIController* GenericAI = Cast<AAIController>(GetController()))
+    {
+        if (UBrainComponent* Brain = GenericAI->GetBrainComponent())
+        {
+            Brain->StopLogic(TEXT("Pawn died"));
+        }
+        GenericAI->StopMovement();
+    }
+    if (RegisteredGameplayManager)
+    {
+        RegisteredGameplayManager->UnregisterDrone(this);
+    }
+
+    if (WeaponComp)
+    {
+        WeaponComp->StopAttack();
+        WeaponComp->ForceResetState();
+        WeaponComp->SetComponentTickEnabled(false);
+    }
+
+    if (MovementComp)
+    {
+        TArray<float> ZeroThrottles;
+        ZeroThrottles.Init(0.f, DroneSchemaConstants::NumThrusterSlots);
+        MovementComp->SetDesiredThrottles(ZeroThrottles);
+        MovementComp->SetManualTestOverride(true); // Blocks any late policy action writes.
+        MovementComp->SetComponentTickEnabled(false);
+    }
+
+    // 2. Explosion: blow every thruster off and push the debris outward.
+    UPrimitiveComponent* PhysBody = GetPhysicsBody();
+    const FVector BlastOrigin = PhysBody ? PhysBody->GetCenterOfMass() : GetActorLocation();
+
+    TArray<UThrusterComponent*> Thrusters;
+    GetComponents<UThrusterComponent>(Thrusters);
+    for (UThrusterComponent* Thruster : Thrusters)
+    {
+        if (!Thruster)
+        {
+            continue;
+        }
+        Thruster->DetachAndFall();
+        if (ExplosionDebrisVelocityCmSec > 0.f && Thruster->ThrusterAssemblyActor && Thruster->ThrusterAssemblyActor->ThrusterPhysicsBody
+            && Thruster->ThrusterAssemblyActor->ThrusterPhysicsBody->IsSimulatingPhysics())
+        {
+            Thruster->ThrusterAssemblyActor->ThrusterPhysicsBody->AddRadialImpulse(
+                BlastOrigin, ExplosionDebrisRadiusCm, ExplosionDebrisVelocityCmSec, ERadialImpulseFalloff::RIF_Constant, true);
+        }
+    }
+
+    Multicast_PlayBodyExplosionFx();
+
+    if (!bHideHullOnDeath && PhysBody && PhysBody->IsSimulatingPhysics() && ExplosionDebrisVelocityCmSec > 0.f)
+    {
+        PhysBody->AddAngularImpulseInDegrees(FMath::VRand() * 360.f, NAME_None, true);
+    }
+    ApplyDeathPresentationLocal(); // Clients run it from OnRep_IsDead.
+
+    OnDroneDied.Broadcast(this, Reason);
+
+    // 3. Release the AI controller (unpossess + destroy for non-player controllers).
+    DetachFromControllerPendingDestroy();
+
+    if (DeathDestroyDelaySec > 0.f)
+    {
+        SetLifeSpan(DeathDestroyDelaySec);
+    }
+}
+
+void ADronePawn::OnRep_IsDead()
+{
+    if (bIsDead)
+    {
+        ApplyDeathPresentationLocal();
+    }
+}
+
+void ADronePawn::ApplyDeathPresentationLocal()
+{
     TArray<UThrusterComponent*> Thrusters;
     GetComponents<UThrusterComponent>(Thrusters);
     for (UThrusterComponent* Thruster : Thrusters)
     {
         if (Thruster)
         {
-            Thruster->DetachAndFall();
+            Thruster->StopExhaustVfx();
+        }
+    }
+
+    if (!bHideHullOnDeath)
+    {
+        return;
+    }
+
+    // Hide every visual on the pawn except Niagara (the fallback explosion component may still be playing).
+    TArray<UPrimitiveComponent*> Primitives;
+    GetComponents<UPrimitiveComponent>(Primitives);
+    for (UPrimitiveComponent* Prim : Primitives)
+    {
+        if (Prim && !Prim->IsA<UNiagaraComponent>())
+        {
+            Prim->SetVisibility(false, false);
+        }
+    }
+    TArray<ULightComponent*> Lights;
+    GetComponents<ULightComponent>(Lights);
+    for (ULightComponent* Light : Lights)
+    {
+        if (Light)
+        {
+            Light->SetVisibility(false, false);
+        }
+    }
+
+    if (UPrimitiveComponent* PhysBody = GetPhysicsBody())
+    {
+        PhysBody->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+        if (HasAuthority())
+        {
+            PhysBody->SetSimulatePhysics(false);
         }
     }
 }
@@ -485,12 +854,11 @@ void ADronePawn::TestPitchRotation(float Direction)
         return;
     }
 
-    const float AppliedThrottle = PrepareMovementForManualTest(this, MovementComp, FMath::Abs(Direction) > KINDA_SMALL_NUMBER);
     MovementComp->SetPitchInput(Direction);
 
     const FString Msg = FString::Printf(
-        TEXT("TestPitchRotation(%.2f) | Throttle=%.2f | LayoutValid=%s"),
-        Direction, AppliedThrottle, MovementComp->HasValidFourSlotLayout() ? TEXT("YES") : TEXT("NO"));
+        TEXT("TestPitchRotation(%.2f) | LayoutValid=%s"),
+        Direction, MovementComp->HasValidFourSlotLayout() ? TEXT("YES") : TEXT("NO"));
     UE_LOG(LogTemp, Warning, TEXT("%s"), *Msg);
     if (GEngine)
     {
@@ -594,13 +962,30 @@ void ADronePawn::SetBodyExplosionVfx(UNiagaraComponent* InNiagaraComp)
 
 void ADronePawn::PlayBodyExplosionFxLocal()
 {
-    if (!BodyExplosionNiagaraComponent)
+    if (GetNetMode() == NM_DedicatedServer || !GetWorld())
     {
         return;
     }
 
-    BodyExplosionNiagaraComponent->DeactivateImmediate();
-    BodyExplosionNiagaraComponent->Activate(true);
+    const UPrimitiveComponent* PhysBody = GetPhysicsBody();
+    const FVector Location = PhysBody ? PhysBody->GetComponentLocation() : GetActorLocation();
+
+    if (ExplosionVfxSystem)
+    {
+        // Fire-and-forget at the location so the effect outlives the pawn (hidden / destroyed after death).
+        UNiagaraFunctionLibrary::SpawnSystemAtLocation(GetWorld(), ExplosionVfxSystem, Location, FRotator::ZeroRotator,
+            ExplosionVfxScale, true, true, ENCPoolMethod::None, true);
+    }
+    else if (BodyExplosionNiagaraComponent)
+    {
+        BodyExplosionNiagaraComponent->DeactivateImmediate();
+        BodyExplosionNiagaraComponent->Activate(true);
+    }
+
+    if (ExplosionSound)
+    {
+        UGameplayStatics::PlaySoundAtLocation(this, ExplosionSound, Location);
+    }
 }
 
 void ADronePawn::SetCommanderTargetLocation(const FVector& NewTarget)

@@ -111,39 +111,51 @@ struct FDroneTrainingState
 	bool bDisturbanceActive = false;
 	bool bRecoveredFromDisturbance = false;
 	bool bHoverFeasibleAfterFailure = true;
+	/** TimeInEpisode at the most recent thruster loss (start-detached included); -1 = none this episode. */
+	float ThrusterLossTimeSec = -1.f;
+	/** Lost-thruster count seen last tick; an increase marks a new loss and opens the recovery window. */
+	int32 LastLostThrusterCount = 0;
+
+	// --- Reward telemetry (reward v2). *Term fields are per-step (already multiplied by the step interval). ---
 	float LastProgressPerSec = 0.f;
 	float LastYawRateDegPerSec = 0.f;
-	float LastTargetTerm = 0.f;
-	float LastHoverTerm = 0.f;
-	float LastSpinTerm = 0.f;
-	float LastSensorTerm = 0.f;
+	float LastTargetTerm = 0.f;      // velocity tracking + progress + distance
+	float LastHoverTerm = 0.f;       // precision (bullseye) + alive
+	float LastSpinTerm = 0.f;        // tilt + angular rate + yaw-rate error penalties
+	float LastFacingTerm = 0.f;
 	float LastTiltDeg = 0.f;
 	float LastYawErrorDeg = 0.f;
 	float LastActionEffort = 0.f;
 	float LastActionDelta = 0.f;
-	float LastRecoverySignal = 0.f;
-	float LastOrientationJitter = 0.f;
-	/** Cached speed deficit penalty for telemetry (per-step, before DeltaTime). */
-	float LastSpeedDeficitPenalty = 0.f;
+	float LastRecoverySignal = 0.f;  // detached-thruster recovery term (per-step)
 	float LastOverspeedPenalty = 0.f;
-	float LastSpeedTrackingReward = 0.f;
-	float LastTiltExcessPenalty = 0.f;
-	float LastAltitudeProgressReward = 0.f;
-	float PreviousAbsZErrorCm = -1.f;
+	float LastVelocityTrackingScore = 0.f; // [0..1]
 	float BestAbsZErrorCm = -1.f;
 	float LastAbsZErrorCm = 0.f;
 	float LastXYDistToTargetCm = 0.f;
 	float Last3DDistToTargetCm = 0.f;
 	bool bEpisodeStartedWithDetach = false;
 
-	float PreviousSinPitch = 0.f;
-	float PreviousSinRoll = 0.f;
+	/** Curriculum phase used by THIS episode (== manager phase, or an earlier phase when replaying). */
+	EDroneTrainingPhase EpisodePhase = EDroneTrainingPhase::Phase1_PositionOnly;
 
-	/** Previous yaw in degrees for shortest-path delta yaw calculations. */
-	float PreviousYawDeg = 0.f;
+	/** Number of position jackpots collected this episode (continuous episodes can collect several). */
+	int32 JackpotsThisEpisode = 0;
 
-	/** Last computed heading drift penalty magnitude (for telemetry). */
-	float LastHeadingDriftPenalty = 0.f;
+	// --- Target / look-at velocity estimate for observations (finite difference per decision step) ---
+	FVector ObsTargetVelocity = FVector::ZeroVector;
+	FVector ObsLookAtVelocity = FVector::ZeroVector;
+	FVector PrevObsTargetWorld = FVector::ZeroVector;
+	FVector PrevObsLookAtWorld = FVector::ZeroVector;
+	bool bHasPrevObsTargets = false;
+
+	// --- Moving / re-assigned target curriculum ---
+	bool bMovingTargetEpisode = false;
+	FVector EpisodeTargetVelocity = FVector::ZeroVector;
+	FVector DesiredTargetVelocity = FVector::ZeroVector;
+	float TimeUntilTargetVelocityChange = 0.f;
+	bool bTargetJumpsEnabled = false;
+	float TimeUntilTargetJump = 0.f;
 
 	/** Smoothed yaw error for jackpot gate; -1 = not initialized this approach. */
 	float SmoothedJackpotYawErrorDeg = -1.f;
@@ -157,7 +169,6 @@ struct FDroneTrainingState
 	FVector EpisodeLookAtVelocity = FVector::ZeroVector;
 	float TimeUntilLookAtRetarget = 0.f;
 	float TimeSinceLastPositionJackpot = 0.f;
-	float LastLookAtTrackingTerm = 0.f;
 
 	// --- Phase 6: NavMesh Corridor Waypoint State ---
 	/** Full elevated path from spawn to destination, generated once per episode (or re-generated per-leg). */
@@ -215,6 +226,8 @@ public:
 	virtual float GetMaxAllowedSpeedForObs() const override;
 	virtual bool UseHoverTrimResidualActionsForControl() const override;
 	virtual float GetResidualThrottleHalfRangeForControl() const override;
+	virtual void GetTargetVelocitiesForObs(int32 AgentId, FVector& OutTargetVelocity, FVector& OutLookAtVelocity) const override;
+	virtual float GetObservationNoiseScaleForObs() const override;
 
 	/** Telemetry & Portfolio Read Accessors */
 	const TArray<FDroneTrainingState>& GetActiveDroneStates() const { return ActiveDrones; }
@@ -224,6 +237,8 @@ public:
 	int32 GetTotalCompletedEpisodes() const { return TotalCompletedEpisodes; }
 	float GetRollingMeanEpisodeReward() const;
 	float GetRollingSuccessRate() const;
+	/** Success rate over recent episodes that ran the manager's current phase (replay episodes excluded). */
+	float GetPhaseRollingSuccessRate() const;
 	FString GetActiveCheckpointDirectory() const { return ActiveCheckpointDirectory; }
 	FString GetCheckpointStatusMessage() const { return CheckpointStatusMessage; }
 
@@ -316,6 +331,58 @@ protected:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Checkpoints")
 	bool bAllowIncompatibleCheckpointLoad = false;
 
+	/**
+	 * When no compatible on-disk snapshot exists, warm-start from NeuralNetAsset / CriticNeuralNetAsset weights
+	 * (only if their shape matches the current schema). Default false: a missing snapshot means a clean cold start,
+	 * so stale weights from an older observation schema can never leak into a new run.
+	 */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|Checkpoints")
+	bool bWarmStartFromAssetsWithoutSnapshot = false;
+
+	// --- Curriculum ---
+
+	/** Automatically advance CurrentTrainingPhase (up to Phase 5) when the current phase's rolling success rate is high enough. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training Curriculum")
+	bool bAutoPromotePhase = true;
+
+	/** Rolling success rate (over current-phase episodes) required for promotion. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training Curriculum", meta = (ClampMin = "0.1", ClampMax = "1.0"))
+	float PromotionSuccessRate = 0.8f;
+
+	/** Minimum completed current-phase episodes in the rolling window before promotion is considered. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training Curriculum", meta = (ClampMin = "20"))
+	int32 PromotionMinEpisodes = 200;
+
+	/** Probability that an episode replays a random EARLIER phase (prevents forgetting). Not used in Phase 1 or Phase 6. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training Curriculum", meta = (ClampMin = "0.0", ClampMax = "0.9"))
+	float PhaseReplayChance = 0.3f;
+
+	// --- PPO / network (must stay identical between runs that share a checkpoint) ---
+
+	/** Discount factor. 0.995 at 20 Hz ≈ 10 s horizon (0.99 ≈ 5 s is short for navigation + recovery). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.9", ClampMax = "0.9999"))
+	float DiscountFactor = 0.995f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float GaeLambda = 0.95f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.000001"))
+	float LearningRatePolicy = 0.0001f;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.000001"))
+	float LearningRateCritic = 0.001f;
+
+	/** Entropy bonus weight. Keep small; raise slightly (e.g. 0.001) if action noise collapses early. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.0"))
+	float ActionEntropyWeight = 0.0f;
+
+	/** Gradient-norm clipping stabilizes PPO with large discrete rewards (jackpot / crash). */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO")
+	bool bUseGradNormMaxClipping = true;
+
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Training|PPO", meta = (ClampMin = "0.01"))
+	float GradNormMax = 0.5f;
+
 public:
 	/** Internal handler to cleanly manage an agent's Reset */
 	void ResetAgent(int32 AgentId, FString Reason = "Initial");
@@ -368,9 +435,6 @@ private:
 
 	UPROPERTY(EditAnywhere, Category = "Training|Debug")
 	bool bDrawThrusterForces = false;
-
-	UPROPERTY(EditAnywhere, Category = "Training|Debug")
-	bool bDrawSensorLines = false;
 
 	UPROPERTY(EditAnywhere, Category = "Training|Debug")
 	bool bDrawNavWaypoints = false;
@@ -427,6 +491,24 @@ private:
 	static FVector CalculatePurePursuitTarget(const TArray<FVector>& Points, const FVector& PawnLocation, float LookAheadDistance, float CornerLookAheadScalar = 1.0f, float* OutCrossTrackErrorSq = nullptr);
 
 	void UpdatePhase4LookAt(FDroneTrainingState& State, float DeltaTime);
+
+	/** Moves / re-assigns the navigation target for moving-target episodes (BT-like behaviour). */
+	void UpdateMovingTarget(FDroneTrainingState& State, float DeltaTime);
+
+	/** Teleports the target to a fresh random point near the drone (simulates a new BT assignment). */
+	void JumpTarget(FDroneTrainingState& State);
+
+	/** Finite-difference target / look-at velocity estimates; called once per decision step before observations. */
+	void UpdateObservedTargetVelocities(float ElapsedStepSec);
+
+	/** Picks this episode's phase (current or replay of an earlier phase). */
+	EDroneTrainingPhase SampleEpisodePhase() const;
+
+	/** Records an episode outcome and promotes the curriculum phase when the success criterion is met. */
+	void RecordEpisodeOutcomeForCurriculum(const FDroneTrainingState& State, bool bSuccess);
+
+	/** True if disturbances (wind / impacts / failures / recovery spawns) are active for this episode phase. */
+	bool AreDisturbancesActiveForPhase(EDroneTrainingPhase Phase) const;
 	void LogEffectiveStartupConfiguration(const ADronePawn* SampleDrone) const;
 	void StepDeterministicActuatorCalibration(float DeltaTime);
 	void UpdateDisturbanceRecoveryMetrics(FDroneTrainingState& State, float DeltaTime);
@@ -441,4 +523,7 @@ private:
 	static constexpr int32 RollingWindowCapacity = 100;
 	TArray<float> RollingEpisodeRewards;
 	TArray<uint8> RollingEpisodeSuccesses;
+
+	/** Rolling success window for episodes run in CurrentTrainingPhase (cleared on promotion). */
+	TArray<uint8> PhaseRollingSuccesses;
 };
