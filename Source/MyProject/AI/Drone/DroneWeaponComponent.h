@@ -54,6 +54,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Weapon")
 	void GetChargeLaserEndpoints(FVector& OutMuzzleWorld, TArray<FVector>& OutEndPointsWorld) const;
 
+	/** World-space muzzle: this component's transform plus MuzzleLocalOffset (place the component at the barrel tip). */
+	UFUNCTION(BlueprintPure, Category = "Weapon")
+	FVector GetMuzzleWorldLocation() const;
+
+	/** Optional fine offset (cm) in this component's local space from its origin to the muzzle. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Weapon")
+	FVector MuzzleLocalOffset = FVector::ZeroVector;
+
 	UFUNCTION(BlueprintPure, Category = "Weapon")
 	float GetMaxRange() const { return MaxRange; }
 

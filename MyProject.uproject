@@ -26,10 +26,6 @@
 			"Enabled": true
 		},
 		{
-			"Name": "MetaHumanCharacter",
-			"Enabled": true
-		},
-		{
 			"Name": "AlembicHairImporter",
 			"Enabled": true
 		},
@@ -39,6 +35,10 @@
 		},
 		{
 			"Name": "TensorBoard",
+			"Enabled": true
+		},
+		{
+			"Name": "MetaHumanCharacter",
 			"Enabled": true
 		}
 	]

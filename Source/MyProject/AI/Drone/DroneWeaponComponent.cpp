@@ -100,6 +100,11 @@ void UDroneWeaponComponent::ForceResetState()
 	AimLocation = FVector::ZeroVector;
 }
 
+FVector UDroneWeaponComponent::GetMuzzleWorldLocation() const
+{
+	return GetComponentTransform().TransformPositionNoScale(MuzzleLocalOffset);
+}
+
 void UDroneWeaponComponent::GetChargeLaserDirections(TArray<FVector>& OutDirections) const
 {
 	OutDirections.Reset();
@@ -110,7 +115,7 @@ void UDroneWeaponComponent::GetChargeLaserDirections(TArray<FVector>& OutDirecti
 		return;
 	}
 
-	const FVector Origin = OwnerActor->GetActorLocation();
+	const FVector Origin = GetMuzzleWorldLocation();
 	const FVector Forward = (AimLocation - Origin).GetSafeNormal();
 	const float CurrentSpread = FMath::Lerp(InitialChargeSpreadDegrees, 0.0f, ChargeProgress);
 
@@ -141,7 +146,7 @@ void UDroneWeaponComponent::GetChargeLaserEndpoints(FVector& OutMuzzleWorld, TAr
 		return;
 	}
 
-	OutMuzzleWorld = OwnerActor->GetActorLocation() + OwnerActor->GetActorForwardVector() * 60.f + FVector(0.f, 0.f, 40.f);
+	OutMuzzleWorld = GetMuzzleWorldLocation();
 
 	TArray<FVector> Dirs;
 	GetChargeLaserDirections(Dirs);
@@ -298,7 +303,7 @@ void UDroneWeaponComponent::FireProjectileShot()
 		return;
 	}
 
-	const FVector Start = OwnerActor->GetActorLocation() + OwnerActor->GetActorForwardVector() * 60.f + FVector(0.f, 0.f, 40.f);
+	const FVector Start = GetMuzzleWorldLocation();
 	const FVector DesiredDirection = (AimLocation - Start).GetSafeNormal();
 	const FVector BaseDirection = GetConstrainedAimDirection(Start, DesiredDirection);
 	const FVector ShotDirection = FMath::VRandCone(BaseDirection, FMath::DegreesToRadians(FireSpreadDegrees)).GetSafeNormal();
